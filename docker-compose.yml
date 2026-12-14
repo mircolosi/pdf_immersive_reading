@@ -1,0 +1,14 @@
+services:
+  pdf-immersive-reading:
+    build: .
+    image: pdf-immersive-reading
+    container_name: pdf-immersive-reading
+    tty: true
+    ports:
+      - "127.0.0.1:${PORT:-3320}:${PORT:-3320}"
+    environment:
+      - PORT=${PORT:-3320}
+      - ROOT_PATH=/pdf
+    volumes:
+      - ./.cache:/app/.cache
+      - ./config.yaml:/app/config.yaml:ro

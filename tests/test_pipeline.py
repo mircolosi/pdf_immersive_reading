@@ -1,186 +1,229 @@
-"""Smallest runnable self-check for the non-trivial logic: segmentation,
-chunking, cache round-trip, and controller seek/generation invalidation.
-No TTS network calls — uses a fake in-process engine. Run: python tests/test_pipeline.py
+"""Runnable self-check suite for coordinate extraction, segmentation, cache,
+controller state machine, and FastAPI endpoints.
+No TTS network calls — uses a fake in-process engine. Run: uv run tests/test_pipeline.py
 """
 
+import json
 import logging
 import os
 import re
 import sys
 import tempfile
+import threading
 import time
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import numpy as np
+import pymupdf
 import soundfile as sf
+from fastapi.testclient import TestClient
 
+from app import create_app
 from engines.base import TTSEngine
-from models import AudioResult
+from models import AudioResult, Sentence, WordTiming
+from pdf.extractors.base import ExtractedBlock, ExtractedLine, ExtractedPage
+from pdf.extractors.plain import PlainLayoutExtractor
+from pdf.extractors.pymupdf_layout import PyMuPDFLayoutExtractor
 from playback.cache import AudioCache
 from playback.controller import PlaybackController
-from text.markdown_inline import (
-    render_inline_html,
-    strip_html_tags,
-    strip_inline_markdown,
-    wrap_words_in_html,
+from text.segmenter import (
+    segment_extracted_page,
+    segment_text,
+    split_for_synthesis,
+    wrap_plain_text_words_in_html,
 )
-from text.segmenter import segment_page, split_for_synthesis
 
-# distinctive word from controller._CALIBRATION_TEXT, so a deliberately broken
-# engine can still answer the constructor's calibration call
 _CALIBRATION_MARKER = "riverbank"
 
 
 class FakeEngine(TTSEngine):
-    def __init__(self, delay_s=0.0):
+    def __init__(self, delay_s=0.0, with_timings=False):
         self.delay_s = delay_s
+        self.with_timings = with_timings
         self.calls = 0
 
     def synthesize(self, text, out_path):
         self.calls += 1
         time.sleep(self.delay_s)
         sr = 16000
-        dur_s = max(0.05, 0.05 * len(text.split()))
+        words = text.split()
+        dur_s = max(0.05, 0.05 * len(words))
         audio = np.zeros(int(sr * dur_s), dtype="float32")
         sf.write(out_path, audio, sr)
-        return AudioResult(sentence_key="", audio_path=out_path, duration_ms=int(dur_s * 1000), word_timings=None)
+        timings = [WordTiming(w, i * 50, (i + 1) * 50) for i, w in enumerate(words)] if self.with_timings else None
+        return AudioResult(sentence_key="", audio_path=out_path, duration_ms=int(dur_s * 1000), word_timings=timings)
 
 
 def make_sample_pdf(path):
-    import pymupdf
-
-    doc = pymupdf.open()
-    for i in range(3):
-        page = doc.new_page()
-        page.insert_textbox(
-            (72, 100, 540, 700),
-            f"Sentence one on page {i + 1}. Sentence two, with a comma. Sentence three wraps up.",
-            fontsize=12,
-        )
-    doc.save(path)
+    with pymupdf.open() as doc:
+        for i in range(3):
+            page = doc.new_page()
+            page.insert_textbox(
+                (72, 100, 540, 700),
+                f"Sentence one on page {i + 1}. Sentence two, with a comma. Sentence three wraps up.",
+                fontsize=12,
+            )
+        doc.save(path)
 
 
-def test_segmentation():
-    sents = segment_page("First sentence. Second sentence! Third?", page_no=1)
+def test_text_segmentation():
+    sents = segment_text("First sentence. Second sentence! Third?", page_no=1)
     assert [s.text for s in sents] == ["First sentence.", "Second sentence!", "Third?"], sents
 
-
-def test_segmentation_ignores_line_wraps():
-    # a sentence wrapped across PDF lines must NOT split on the line breaks,
-    # only on punctuation — this was the reported bug.
-    wrapped = "This is one long sentence that\nwraps across several PDF\nlines before it ends. Second one."
-    sents = segment_page(wrapped, page_no=1)
+    wrapped = "This is one long sentence that\nwraps across several\nlines before it ends. Second one."
+    sents = segment_text(wrapped, page_no=1)
     assert [s.text for s in sents] == [
-        "This is one long sentence that wraps across several PDF lines before it ends.",
+        "This is one long sentence that wraps across several lines before it ends.",
         "Second one.",
     ], sents
 
-
-def test_segmentation_et_al_is_not_a_sentence_break():
-    # "et al." followed by a capitalized word (common in citations) must not
-    # be treated as a sentence end — this was a reported bug.
-    text = "This was shown by Smith et al. In their groundbreaking study, results were surprising. Second sentence."
-    sents = segment_page(text, page_no=1)
+    et_al = "This was shown by Smith et al. In their groundbreaking study, results were surprising. Second sentence."
+    sents = segment_text(et_al, page_no=1)
     assert [s.text for s in sents] == [
         "This was shown by Smith et al. In their groundbreaking study, results were surprising.",
         "Second sentence.",
     ], sents
 
 
-def test_segmentation_markdown_blocks():
-    md = "# Title\n\nFirst para sentence one. First para sentence two.\n\n- item one\n- item two"
-    sents = segment_page(md, page_no=1)
-    assert [(s.block_type, s.text) for s in sents] == [
-        ("heading", "Title"),
-        ("paragraph", "First para sentence one."),
-        ("paragraph", "First para sentence two."),
-        ("list_item", "item one"),
-        ("list_item", "item two"),
-    ], sents
-    assert sents[1].block_index == sents[2].block_index  # same paragraph block
-    assert sents[3].block_index != sents[4].block_index  # each list item its own block
-
-
-def test_strip_html_tags():
-    assert strip_html_tags("water<sup>2</sup>O") == "water2O"
-    assert strip_html_tags("H<sub>2</sub>O") == "H2O"
-    # whitespace *inside* an inline tag pair goes with the tags
-    assert strip_html_tags("See note<sup> 2 </sup>.") == "See note2."
-    # ...but the whitespace around the pair stays
-    assert strip_html_tags("This is <b>bold</b> text") == "This is bold text"
-    # block-level tags leave a space, so their neighbours don't fuse
-    assert strip_html_tags("a<br/>b") == "a b"
-    assert strip_html_tags("<td>Cell one</td><td>Cell two</td>") == " Cell one Cell two "
-    # attributes, including a quoted value containing ">", and namespaced names
-    assert strip_html_tags('<span id="page-1-0"></span>Marker') == "Marker"
-    assert strip_html_tags('<img src="x.png" alt="a > b">tail') == " tail"
-    assert strip_html_tags("<mml:math><mml:mi>x</mml:mi></mml:math> equals") == " x equals"
-    # comments (docling's "<!-- image -->" placeholder) are not spoken
-    assert strip_html_tags("<!-- image -->\nFigure 1").strip() == "Figure 1"
-    # entities become the character they stand for, not their name
-    assert strip_html_tags("Smith &amp; Jones &nbsp;said &lt;hi&gt;") == "Smith & Jones said <hi>"
-    # inequality signs must survive — not every "<"/">"  is a tag
-    assert strip_html_tags("if x < 5 and y > 3") == "if x < 5 and y > 3"
-
-    sents = segment_page("The result<sup> 2 </sup> was significant.", page_no=1)
-    assert sents[0].text == "The result2 was significant."
-    assert sents[0].display_text == "The result2 was significant."
-
-
-def test_inline_markdown():
-    raw = "This is **bold** and *italic* and `code` and a [link](http://x.com)."
-    assert strip_inline_markdown(raw) == "This is bold and italic and code and a link."
-    html = render_inline_html(raw)
-    assert "<strong>bold</strong>" in html
-    assert "<em>italic</em>" in html
-    assert "<code>code</code>" in html
-    assert '<a href="http://x.com"' in html
-    assert ">link</a>" in html
-
-    sents = segment_page("This is **bold** text.", page_no=1)
-    assert sents[0].text == "This is bold text."  # spoken/TTS text is clean
-    assert sents[0].display_text == "This is **bold** text."  # raw markup kept for display
-
-
-def test_inline_markdown_passes_do_not_corrupt_each_other():
-    # Each pass rewrites the whole string, so whatever a pass emits is still on
-    # the table for the next one. That produced genuinely broken HTML.
-    html = render_inline_html("A [link](http://x.com) plus var_name_two here.")
-    # the "_" in the link's own target="_blank" used to pair with the "_" in
-    # var_name_two and swallow the tag
-    assert '<a href="http://x.com" target="_blank" rel="noopener">link</a>' in html
-    assert "<em>" not in html
-
-    # inline code is literal — its content is not emphasis
-    assert render_inline_html("Code `a**b**c` is literal.") == "Code <code>a**b**c</code> is literal."
-    assert strip_inline_markdown("Code `a**b**c` is literal.") == "Code a**b**c is literal."
-
-    # CommonMark: intraword underscores are not emphasis. snake_case
-    # identifiers are common in the PDFs this app reads.
-    assert render_inline_html("variable_name_here") == "variable_name_here"
-    assert strip_inline_markdown("variable_name_here") == "variable_name_here"
-    assert render_inline_html("Real _emphasis_ works.") == "Real <em>emphasis</em> works."
-
-    # emphasis inside link text still renders; the href is left alone
-    assert (
-        render_inline_html("[**bold link**](http://x.com/a_b)")
-        == '<a href="http://x.com/a_b" target="_blank" rel="noopener"><strong>bold link</strong></a>'
-    )
-
-
 def test_plain_text_literal_markup_chars_survive_intact():
-    # plain text was never markdown — a literal asterisk/underscore/bracket
-    # (citation markers, variable names, footnotes) must survive byte-for-
-    # byte, not get eaten as if it were markdown syntax.
     raw = "Effects were strong* and moderate** across trials, p < 0.001. See [1] for variable_name_here."
-    sents = segment_page(raw, page_no=1, produces_inline_markdown=False)
+    sents = segment_text(raw, page_no=1)
     joined = " ".join(s.text for s in sents)
     assert "strong*" in joined
     assert "moderate**" in joined
     assert "[1]" in joined
     assert "variable_name_here" in joined
-    assert sents[0].text == sents[0].display_text  # no speech/display split when not markdown
+
+    wrapped_html = wrap_plain_text_words_in_html("Smith & Jones <test>")
+    assert re.findall(r'class="word" data-w="(\d+)"', wrapped_html) == ["0", "1", "2", "3"]
+
+
+def _chars_to_line(text: str, y0: float, start_x: float = 50.0, step: float = 6.0) -> ExtractedLine:
+    chars = []
+    x = start_x
+    for ch in text:
+        chars.append((ch, (x, y0, x + step, y0 + 12.0)))
+        x += step
+    return ExtractedLine(chars=chars)
+
+
+def test_coordinate_segmentation_dehyphenation_and_boxes():
+    line1 = _chars_to_line("1. Introduction to immer-", 80.0)
+    line2 = _chars_to_line("sive well-", 100.0)
+    line3 = _chars_to_line("known Smith et al. Study ends. Second!", 120.0)
+
+    ext_page = ExtractedPage(
+        page_no=1,
+        width=595.0,
+        height=842.0,
+        blocks=[ExtractedBlock(block_type="paragraph", heading_level=0, lines=[line1, line2, line3])],
+    )
+    pdata = segment_extracted_page(ext_page)
+    assert [s.text for s in pdata.sentences] == [
+        "1. Introduction to immersive well-known Smith et al. Study ends.",
+        "Second!",
+    ], pdata.sentences
+
+    s0 = pdata.sentences[0]
+    tokens0 = re.findall(r"\S+", s0.text)
+    assert len(s0.word_boxes) == len(tokens0), (len(s0.word_boxes), tokens0)
+    assert tokens0[3] == "immersive"
+    assert len(s0.word_boxes[3]) == 2, "hyphenated line-wrap word must have 2 boxes (one per line)"
+    assert s0.word_boxes[3][0][1] == 80.0 and s0.word_boxes[3][1][1] == 100.0
+    assert tokens0[4] == "well-known"
+    assert len(s0.word_boxes[4]) == 2, "compound hyphenated wrap must retain '-' and have 2 boxes"
+    assert len(s0.sentence_boxes) == 3, "sentence spans 3 visual lines"
+
+    s1 = pdata.sentences[1]
+    assert len(s1.word_boxes) == 1 and len(s1.word_boxes[0]) == 1
+    assert len(s1.sentence_boxes) == 1
+
+
+def test_rotated_pdf_coordinates_and_headers(tmp_dir):
+    os.makedirs(tmp_dir, exist_ok=True)
+    rot_pdf = os.path.join(tmp_dir, "rotated.pdf")
+    with pymupdf.open() as doc:
+        p = doc.new_page()
+        p.insert_text((72, 100), "Rotated first sentence. Rotated second!", fontsize=12)
+        p.set_rotation(90)
+        doc.save(rot_pdf)
+
+    for extractor in (PlainLayoutExtractor(), PyMuPDFLayoutExtractor()):
+        pages = extractor.extract_pages(rot_pdf)
+        assert len(pages) == 1
+        pdata = segment_extracted_page(pages[0])
+        assert round(pdata.width) == 842 and round(pdata.height) == 595, (pdata.width, pdata.height)
+        joined = " ".join(s.text for s in pdata.sentences)
+        assert "Rotated first sentence." in joined and "Rotated second!" in joined
+        for s in pdata.sentences:
+            assert len(s.word_boxes) == len(re.findall(r"\S+", s.text))
+            for boxes in s.word_boxes:
+                for x0, y0, x1, y1 in boxes:
+                    assert 0 <= x0 < x1 <= pdata.width + 2
+                    assert 0 <= y0 < y1 <= pdata.height + 2
+
+
+def test_extractors_strip_headers_footers_without_dropping_sparse_body(tmp_dir):
+    os.makedirs(tmp_dir, exist_ok=True)
+    hf_pdf = os.path.join(tmp_dir, "hf.pdf")
+    with pymupdf.open() as doc:
+        for p in range(1, 4):
+            page = doc.new_page()
+            page.insert_text((72, 36), "Running Header", fontsize=9)
+            page.insert_textbox((72, 120, 500, 600), f"42\nBody text on page {p}.", fontsize=12)
+            page.insert_text((290, 810), str(p), fontsize=9)
+        doc.save(hf_pdf)
+
+    for extractor in (PlainLayoutExtractor(True), PyMuPDFLayoutExtractor(True)):
+        pages = extractor.extract_pages(hf_pdf)
+        assert len(pages) == 3
+        for p_no, ext_page in enumerate(pages, start=1):
+            pdata = segment_extracted_page(ext_page)
+            joined = " ".join(s.text for s in pdata.sentences)
+            assert "Running Header" not in joined, joined
+            assert f"Body text on page {p_no}." in joined, joined
+            assert "42" in joined, joined
+
+
+def test_pymupdf_layout_multicolumn_and_scanned_ocr(tmp_dir):
+    os.makedirs(tmp_dir, exist_ok=True)
+    pdf_path = os.path.join(tmp_dir, "multi_ocr.pdf")
+    with pymupdf.open() as doc:
+        p1 = doc.new_page()
+        p1.insert_textbox(
+            (50, 120, 270, 450),
+            "Left column sentence one.\nLeft column continues here.\n"
+            "More left column text.\nLeft wraps cleanly.\nLeft keeps going.\nLeft ends here.",
+            fontsize=11,
+        )
+        p1.insert_textbox(
+            (310, 120, 540, 450),
+            "Right column sentence one.\nRight column continues here.\n"
+            "More right column text.\nRight wraps cleanly.\nRight keeps going.\nRight ends here.",
+            fontsize=11,
+        )
+
+        with pymupdf.open() as tmp_doc:
+            tp = tmp_doc.new_page()
+            tp.insert_text((72, 120), "Scanned OCR sentence one. Second OCR sentence!", fontsize=18)
+            pix = tp.get_pixmap(dpi=150)
+        p2 = doc.new_page()
+        p2.insert_image(p2.rect, pixmap=pix)
+        doc.save(pdf_path)
+
+    pages = PyMuPDFLayoutExtractor(True).extract_pages(pdf_path)
+    assert len(pages) == 2
+
+    p1_data = segment_extracted_page(pages[0])
+    p1_joined = " ".join(s.text for s in p1_data.sentences)
+    assert p1_joined.index("Left column") < p1_joined.index("Right column"), p1_joined
+
+    p2_data = segment_extracted_page(pages[1])
+    assert len(p2_data.sentences) >= 1, "scanned page should yield OCR sentences"
+    for s in p2_data.sentences:
+        assert len(s.word_boxes) == len(re.findall(r"\S+", s.text))
+        assert all(len(wb) >= 1 for wb in s.word_boxes)
 
 
 def test_chunking():
@@ -191,10 +234,8 @@ def test_chunking():
 
 
 def test_cache_roundtrip(tmp_dir):
-    from models import Sentence, WordTiming
-
     cache = AudioCache(tmp_dir, "hash1", "fake", "v1")
-    sentence = Sentence(page_no=1, index_in_page=0, text="hi", char_start=0, char_end=2)
+    sentence = Sentence(page_no=1, index_in_page=0, text="hi")
     tmp_audio = tempfile.mktemp(suffix=".mp3")
     sf.write(tmp_audio, np.zeros(1600, dtype="float32"), 16000)
     result = AudioResult(
@@ -210,10 +251,8 @@ def test_cache_roundtrip(tmp_dir):
 
 
 def test_cache_miss_when_sentence_text_changed(tmp_dir):
-    from models import Sentence, WordTiming
-
     cache = AudioCache(tmp_dir, "hash1", "fake", "v1")
-    stale = Sentence(page_no=1, index_in_page=0, text="The result<sup>2</sup> was.", char_start=0, char_end=27)
+    stale = Sentence(page_no=1, index_in_page=0, text="The result<sup>2</sup> was.")
     tmp_audio = tempfile.mktemp(suffix=".mp3")
     sf.write(tmp_audio, np.zeros(1600, dtype="float32"), 16000)
     cache.put(
@@ -226,23 +265,12 @@ def test_cache_miss_when_sentence_text_changed(tmp_dir):
         ),
     )
 
-    # same page/index — same cache path — but the segmenter now produces
-    # clean text: replaying the old entry would speak the markup and
-    # re-render the panel from its stale word timings
-    fresh = Sentence(page_no=1, index_in_page=0, text="The result2 was.", char_start=0, char_end=16)
+    fresh = Sentence(page_no=1, index_in_page=0, text="The result2 was.")
     assert cache.get(fresh) is None
     assert cache.get(stale) is not None
 
 
 def test_legacy_cache_entry_is_kept_when_its_word_timings_still_match(tmp_dir):
-    # Entries written before "text" was recorded must not all be thrown away:
-    # re-synthesizing a whole document's worth of still-correct audio is
-    # audible as a long silence on every seek. Their word timings say what
-    # was voiced, so they can vouch for the entry themselves.
-    import json
-
-    from models import Sentence
-
     cache = AudioCache(tmp_dir, "hash1", "fake", "v1")
 
     def write_legacy_entry(sentence, spoken_words):
@@ -260,15 +288,15 @@ def test_legacy_cache_entry_is_kept_when_its_word_timings_still_match(tmp_dir):
                 f,
             )
 
-    unchanged = Sentence(page_no=1, index_in_page=0, text="The result2 was.", char_start=0, char_end=16)
+    unchanged = Sentence(page_no=1, index_in_page=0, text="The result2 was.")
     write_legacy_entry(unchanged, ["The", "result2", "was."])
-    assert cache.get(unchanged) is not None  # replayed, no re-synthesis
+    assert cache.get(unchanged) is not None
 
-    changed = Sentence(page_no=2, index_in_page=0, text="The result2 was.", char_start=0, char_end=16)
-    write_legacy_entry(changed, ["The", "result", "sup", "2", "sup", "was."])  # spoke the markup
+    changed = Sentence(page_no=2, index_in_page=0, text="The result2 was.")
+    write_legacy_entry(changed, ["The", "result", "sup", "2", "sup", "was."])
     assert cache.get(changed) is None
 
-    no_evidence = Sentence(page_no=3, index_in_page=0, text="No timings here.", char_start=0, char_end=16)
+    no_evidence = Sentence(page_no=3, index_in_page=0, text="No timings here.")
     audio_path, meta_path = cache._paths(no_evidence)
     sf.write(audio_path, np.zeros(1600, dtype="float32"), 16000)
     with open(meta_path, "w", encoding="utf-8") as f:
@@ -276,202 +304,12 @@ def test_legacy_cache_entry_is_kept_when_its_word_timings_still_match(tmp_dir):
     assert cache.get(no_evidence) is None
 
 
-def test_controller_seek_bumps_generation_but_keeps_ready_audio(tmp_dir, pdf_path):
-    # A seek must invalidate the *word-seek offset* and tell the frontend to
-    # reload, but NOT throw away already-synthesized audio: those entries are
-    # keyed by (page, index) and stay correct across a seek. Clearing them made
-    # every seek and page turn go briefly silent, because poll() emits an empty
-    # data-src for a sentence with no ready audio.
-    config = {
-        "cache": {"dir": tmp_dir, "enabled": True},
-        "pdf": {"render_dpi": 72, "strip_repeated_headers_footers": False, "converter": "plain"},
-        "playback": {"buffer_ahead": 2, "split_long_sentences_over_chars": 1000},
-    }
-    ctrl = PlaybackController(config, FakeEngine(delay_s=0.05), "fake", "v1", is_local_engine=True)
-    ctrl.load_pdf(pdf_path)
-    ctrl.play()
-    for _ in range(40):
-        if ctrl.get_ready(1, 0):
-            break
-        time.sleep(0.05)
-    assert ctrl.get_ready(1, 0) is not None
-
-    ctrl.seek_to_word(1, 0, offset_ms=500)
-    gen_before = ctrl._generation
-    ctrl.next_page()
-    assert ctrl._generation == gen_before + 1
-    assert ctrl.word_seek_offset_ms(1, 0) == 0, "a seek must not leave a stale word offset behind"
-    assert ctrl.get_ready(1, 0) is not None, "page turn must not discard already-synthesized audio"
-
-    # a re-segmentation, on the other hand, makes every (page, index) mean
-    # something else — those results have to go
-    ctrl.load_pdf(pdf_path, converter_name="pymupdf4llm")
-    assert ctrl._ready == {}
-
-
-def test_controller_records_synthesis_failure(tmp_dir, pdf_path):
-    # A synthesis exception used to vanish into the executor's future: the
-    # sentence never became ready and playback just sat silent.
-    class BrokenEngine(FakeEngine):
-        def synthesize(self, text, out_path):
-            if _CALIBRATION_MARKER in text:
-                return super().synthesize(text, out_path)
-            raise RuntimeError("engine exploded")
-
-    config = {
-        "cache": {"dir": tmp_dir, "enabled": False},
-        "pdf": {"render_dpi": 72, "strip_repeated_headers_footers": False, "converter": "plain"},
-        "playback": {"buffer_ahead": 1, "split_long_sentences_over_chars": 1000},
-    }
-    ctrl = PlaybackController(config, BrokenEngine(), "fake", "v1", is_local_engine=True)
-    ctrl.load_pdf(pdf_path)
-    for _ in range(40):
-        if ctrl.error_for(1, 0):
-            break
-        time.sleep(0.05)
-    assert "engine exploded" in (ctrl.error_for(1, 0) or "")
-    assert not ctrl.is_pending(1, 0), "a failed task must not stay marked pending forever"
-    # surfaced as an id list for the client to mark, not baked into the panel
-    _pending, failed = ctrl.marked_sentence_ids()
-    assert "sent-1-0" in failed.split(",")
-
-
-def test_controller_survives_dead_engine_at_startup(tmp_dir):
-    # Calibration runs a real synthesis at construction; a dead network or a
-    # broken local model must surface as a warning, not stop the app booting.
-    class DeadEngine(TTSEngine):
-        def synthesize(self, text, out_path):
-            raise ConnectionError("no route to host")
-
-    config = {
-        "cache": {"dir": tmp_dir, "enabled": False},
-        "pdf": {"render_dpi": 72, "strip_repeated_headers_footers": False, "converter": "plain"},
-        "playback": {"buffer_ahead": 1, "split_long_sentences_over_chars": 1000},
-    }
-    ctrl = PlaybackController(config, DeadEngine(), "fake", "v1", is_local_engine=True)
-    assert ctrl.rtf_warning and "not responding" in ctrl.rtf_warning
-
-
-def test_controller_clears_old_converter_cache_on_switch(tmp_dir, pdf_path):
-    config = {
-        "cache": {"dir": tmp_dir, "enabled": True},
-        "pdf": {"render_dpi": 72, "strip_repeated_headers_footers": False, "converter": "plain"},
-        "playback": {"buffer_ahead": 1, "split_long_sentences_over_chars": 1000},
-    }
-    ctrl = PlaybackController(config, FakeEngine(), "fake", "v1", is_local_engine=True)
-    ctrl.load_pdf(pdf_path)
-    old_cache_dir = ctrl.cache.dir
-    assert os.path.isdir(old_cache_dir)
-
-    ctrl.load_pdf(pdf_path, converter_name="pymupdf4llm")
-    assert not os.path.exists(old_cache_dir), "old converter's cache must be removed after switching"
-    assert os.path.isdir(ctrl.cache.dir)
-    assert ctrl.cache.dir != old_cache_dir
-
-
-def test_controller_cache_hit_is_fast(tmp_dir, pdf_path):
-    config = {
-        "cache": {"dir": tmp_dir, "enabled": True},
-        "pdf": {"render_dpi": 72, "strip_repeated_headers_footers": False, "converter": "plain"},
-        "playback": {"buffer_ahead": 1, "split_long_sentences_over_chars": 1000},
-    }
-    engine = FakeEngine(delay_s=0.2)
-    ctrl = PlaybackController(config, engine, "fake", "v1", is_local_engine=True)
-    ctrl.load_pdf(pdf_path)
-    ctrl.play()
-    for _ in range(30):
-        if ctrl.get_ready(1, 0):
-            break
-        time.sleep(0.05)
-    assert ctrl.get_ready(1, 0) is not None
-
-    ctrl.seek_to_sentence(1, 0)
-    start = time.monotonic()
-    for _ in range(30):
-        if ctrl.get_ready(1, 0):
-            break
-        time.sleep(0.02)
-    elapsed = time.monotonic() - start
-    assert elapsed < 0.2, f"cache-hit replay should be near-instant, took {elapsed}s"
-
-
-def test_controller_load_text(tmp_dir, pdf_path):
-    # pasted text reuses the whole pipeline, but has no PDF: one page, no page
-    # image, and its markup must stay literal (it was never markdown).
-    config = {
-        "cache": {"dir": tmp_dir, "enabled": True},
-        "pdf": {"render_dpi": 72, "strip_repeated_headers_footers": False, "converter": "pymupdf4llm"},
-        "playback": {"buffer_ahead": 1, "split_long_sentences_over_chars": 1000},
-    }
-    ctrl = PlaybackController(config, FakeEngine(), "fake", "v1", is_local_engine=True)
-    ctrl.load_text("Hello a_b_c world. Second one here.")
-
-    assert ctrl.pdf_path is None and ctrl.text_mode
-    assert ctrl.page_count == 1
-    assert len(ctrl.sentences_for(1)) == 2
-    assert ctrl.render_markdown is False
-    assert "a_b_c" in ctrl.render_text_panel_html()
-
-    # switching back to a PDF must leave no text-mode state behind
-    ctrl.load_pdf(pdf_path)
-    assert ctrl.text_mode is False and ctrl.pdf_path == pdf_path
-
-
-def test_controller_next_position_crosses_page_boundary(tmp_dir, pdf_path):
-    # next_position() is what feeds the frontend's gapless handoff — if it
-    # stalls at the last sentence of a page, playback goes silent on every
-    # page turn instead of only at the end of the document.
-    config = {
-        "cache": {"dir": tmp_dir, "enabled": False},
-        "pdf": {"render_dpi": 72, "strip_repeated_headers_footers": False, "converter": "plain"},
-        "playback": {"buffer_ahead": 1, "split_long_sentences_over_chars": 1000},
-    }
-    ctrl = PlaybackController(config, FakeEngine(), "fake", "v1", is_local_engine=True)
-    ctrl.load_pdf(pdf_path)
-
-    assert ctrl.next_position() == (1, 1)
-
-    last_page = ctrl.page_count
-    ctrl.seek_to_sentence(last_page, len(ctrl.sentences_for(last_page)) - 1)
-    assert ctrl.next_position() is None  # end of document, nothing to hand off to
-
-    if last_page > 1:
-        ctrl.seek_to_sentence(1, len(ctrl.sentences_for(1)) - 1)
-        assert ctrl.next_position() == (2, 0)
-
-
-def test_word_wrapping_preserves_text_and_markup():
-    # Word spans are rendered up front, before any audio exists, so the panel
-    # never changes shape mid-playback. They must not disturb the text or the
-    # inline markup around them.
-    for raw in [
-        "This is **two words** bold and *italic* here.",
-        "See [the link](http://x.com) and `code_here`, ok?",
-        'He said, "it works" (mostly); we shipped it.',
-    ]:
-        rendered = render_inline_html(raw)
-        wrapped = wrap_words_in_html(rendered)
-        assert re.sub(r"<[^>]+>", "", wrapped) == re.sub(r"<[^>]+>", "", rendered), wrapped
-        # Indices must count *spoken* words, so they line up with
-        # align_timings_to_words. A tag boundary inside a word ("<code>x</code>,")
-        # yields two spans, and both must share one index rather than consume two.
-        indices = re.findall(r'class="word" data-w="(\d+)"', wrapped)
-        assert len(set(indices)) == len(re.sub(r"<[^>]+>", "", rendered).split()), wrapped
-        assert [int(i) for i in sorted(set(indices), key=int)] == list(range(len(set(indices))))
-
-    # emphasis spanning two words nests the spans rather than being split
-    wrapped = wrap_words_in_html(render_inline_html("a **two words** b"))
-    assert "<strong><span" in wrapped and "</span></strong>" in wrapped
-
-
 def test_align_timings_to_words():
-    from models import WordTiming
-
     def timings(*pairs):
         return [WordTiming(word=w, start_ms=s, end_ms=s + 90) for w, s in pairs]
 
     text = 'He said, "it works" (mostly); we shipped it.'
-    words = text.split()  # He / said, / "it / works" / (mostly); / we / shipped / it.
+    words = text.split()
     aligned = PlaybackController.align_timings_to_words(
         text,
         timings(
@@ -486,88 +324,301 @@ def test_align_timings_to_words():
         ),
     )
     assert len(aligned) == len(words)
-    assert aligned[0] == [0, 90]  # punctuation rides along with its word
-    assert aligned[1] == [100, 190]
-    # the repeated "it" must land on its *own* occurrence, not the first match
+    assert aligned[0] == [0, 90]
     assert aligned[2] == [200, 290]
     assert aligned[7] == [700, 790]
 
-    # several boundaries for one visible token keep the union of their span
     merged = PlaybackController.align_timings_to_words(
         "a well-known result", timings(("a", 0), ("well", 100), ("known", 200), ("result", 300))
     )
     assert merged == [[0, 90], [100, 290], [300, 390]]
 
-    # a timing the engine normalized away is skipped, leaving its word untimed
-    # — it can no longer corrupt the text, since this returns indices not markup
     partial = PlaybackController.align_timings_to_words(
         "we saw 42 cases", timings(("we", 0), ("saw", 100), ("forty-two", 200), ("cases", 300))
     )
     assert partial == [[0, 90], [100, 190], None, [300, 390]]
 
 
-def test_panel_html_is_independent_of_playback_state(tmp_dir, pdf_path):
-    # The whole point of the render/state split: one sentence finishing
-    # prefetch must not change a single byte of the panel, or Gradio remounts
-    # the entire subtree and takes the live highlight with it.
-    config = {
-        "cache": {"dir": tmp_dir, "enabled": False},
-        "pdf": {"render_dpi": 72, "strip_repeated_headers_footers": False, "converter": "plain"},
-        "playback": {"buffer_ahead": 2, "split_long_sentences_over_chars": 1000},
+def _cfg(tmp_dir, extractor="plain", cache_enabled=True, buffer_ahead=1, split_chars=1000):
+    return {
+        "cache": {"dir": tmp_dir, "enabled": cache_enabled},
+        "pdf": {"strip_repeated_headers_footers": False, "extractor": extractor},
+        "playback": {"buffer_ahead": buffer_ahead, "split_long_sentences_over_chars": split_chars},
     }
-    ctrl = PlaybackController(config, FakeEngine(delay_s=0.05), "fake", "v1", is_local_engine=True)
-    ctrl.load_pdf(pdf_path)
-    before = ctrl.render_text_panel_html()
-    assert 'class="word"' in before, "word spans must exist before any audio does"
-    assert "data-pending" not in before and "data-error" not in before
 
+
+def test_controller_seek_bumps_generation_but_keeps_ready_audio(tmp_dir, pdf_path):
+    ctrl = PlaybackController(
+        _cfg(tmp_dir, buffer_ahead=2), FakeEngine(delay_s=0.05), "fake", "v1", is_local_engine=True
+    )
+    ctrl.load_pdf(pdf_path)
     ctrl.play()
     for _ in range(40):
         if ctrl.get_ready(1, 0):
             break
         time.sleep(0.05)
     assert ctrl.get_ready(1, 0) is not None
-    assert ctrl.render_text_panel_html() == before, "panel changed when audio became ready"
 
-    # the state that used to live in that HTML is published separately
-    pending, failed = ctrl.marked_sentence_ids()
-    assert failed == ""
-    assert "sent-1-0" not in pending  # already ready
-
-    # a page turn is the one thing that legitimately re-renders
+    ctrl.seek_to_word(1, 0, offset_ms=500)
+    gen_before = ctrl._generation
     ctrl.next_page()
-    assert ctrl.render_text_panel_html() != before
+    assert ctrl._generation == gen_before + 1
+    assert ctrl.word_seek_offset_ms(1, 0) == 0
+    assert ctrl.get_ready(1, 0) is not None
+
+    ctrl.load_pdf(pdf_path, extractor_name="pymupdf-layout")
+    assert ctrl._ready == {}
+    ctrl._executor.shutdown(wait=True)
+
+
+def test_controller_records_synthesis_failure(tmp_dir, pdf_path):
+    class BrokenEngine(FakeEngine):
+        def synthesize(self, text, out_path):
+            if _CALIBRATION_MARKER in text:
+                return super().synthesize(text, out_path)
+            raise RuntimeError("engine exploded")
+
+    ctrl = PlaybackController(_cfg(tmp_dir, cache_enabled=False), BrokenEngine(), "fake", "v1", is_local_engine=True)
+    ctrl.load_pdf(pdf_path)
+    for _ in range(40):
+        if ctrl.error_for(1, 0):
+            break
+        time.sleep(0.05)
+    assert "engine exploded" in (ctrl.error_for(1, 0) or "")
+    assert not ctrl.is_pending(1, 0)
+    _pending, failed = ctrl.marked_sentence_ids()
+    assert "sent-1-0" in failed
+    ctrl._executor.shutdown(wait=True)
+
+
+def test_controller_survives_dead_engine_at_startup(tmp_dir):
+    class DeadEngine(TTSEngine):
+        def synthesize(self, text, out_path):
+            raise ConnectionError("no route to host")
+
+    ctrl = PlaybackController(_cfg(tmp_dir, cache_enabled=False), DeadEngine(), "fake", "v1", is_local_engine=True)
+    assert ctrl.rtf_warning and "not responding" in ctrl.rtf_warning
+    ctrl._executor.shutdown(wait=True)
+
+
+def test_controller_clears_old_extractor_cache_on_switch(tmp_dir, pdf_path):
+    ctrl = PlaybackController(_cfg(tmp_dir), FakeEngine(), "fake", "v1", is_local_engine=True)
+    ctrl.load_pdf(pdf_path)
+    old_cache_dir = ctrl.cache.dir
+    assert os.path.isdir(old_cache_dir)
+
+    ctrl.load_pdf(pdf_path, extractor_name="pymupdf-layout")
+    ctrl._executor.shutdown(wait=True)
+    assert not os.path.exists(old_cache_dir)
+    assert os.path.isdir(ctrl.cache.dir)
+    assert ctrl.cache.dir != old_cache_dir
+
+
+def test_controller_cache_hit_is_fast(tmp_dir, pdf_path):
+    ctrl = PlaybackController(_cfg(tmp_dir), FakeEngine(delay_s=0.2), "fake", "v1", is_local_engine=True)
+    ctrl.load_pdf(pdf_path)
+    ctrl.play()
+    for _ in range(40):
+        if ctrl.get_ready(1, 0):
+            break
+        time.sleep(0.05)
+    assert ctrl.get_ready(1, 0) is not None
+
+    ctrl.seek_to_sentence(1, 0)
+    start = time.monotonic()
+    for _ in range(30):
+        if ctrl.get_ready(1, 0):
+            break
+        time.sleep(0.02)
+    elapsed = time.monotonic() - start
+    assert elapsed < 0.2, f"cache-hit replay should be near-instant, took {elapsed}s"
+    ctrl._executor.shutdown(wait=True)
+
+
+def test_controller_load_text_and_mode_switch(tmp_dir, pdf_path):
+    ctrl = PlaybackController(
+        _cfg(tmp_dir, extractor="pymupdf-layout"), FakeEngine(), "fake", "v1", is_local_engine=True
+    )
+    ctrl.load_text("Hello a_b_c world. Second one here.")
+
+    assert ctrl.pdf_path is None and ctrl.text_mode and ctrl.mode == "text"
+    assert ctrl.page_count == 1
+    assert len(ctrl.sentences_for(1)) == 2
+    assert "a_b_c" in ctrl.render_text_panel_html()
+
+    ctrl.load_pdf(pdf_path)
+    assert ctrl.text_mode is False and ctrl.mode == "pdf" and ctrl.pdf_path == pdf_path
+    manifest = ctrl.document_manifest()
+    assert manifest["mode"] == "pdf" and len(manifest["pages"]) == 3
+    ctrl._executor.shutdown(wait=True)
+
+
+def test_controller_next_position_crosses_page_boundary(tmp_dir, pdf_path):
+    ctrl = PlaybackController(_cfg(tmp_dir, cache_enabled=False), FakeEngine(), "fake", "v1", is_local_engine=True)
+    ctrl.load_pdf(pdf_path)
+    assert ctrl.next_position() == (1, 1)
+
+    last_page = ctrl.page_count
+    ctrl.seek_to_sentence(last_page, len(ctrl.sentences_for(last_page)) - 1)
+    assert ctrl.next_position() is None
+
+    ctrl.seek_to_sentence(1, len(ctrl.sentences_for(1)) - 1)
+    assert ctrl.next_position() == (2, 0)
+    ctrl._executor.shutdown(wait=True)
+
+
+def test_controller_chunked_synthesis(tmp_dir):
+    ctrl = PlaybackController(
+        _cfg(tmp_dir, buffer_ahead=0, split_chars=15), FakeEngine(), "fake", "v1", is_local_engine=True
+    )
+    ctrl.load_text("First clause, second clause, third clause.")
+    for _ in range(40):
+        if ctrl.get_ready(1, 0):
+            break
+        time.sleep(0.05)
+    ready = ctrl.get_ready(1, 0)
+    assert ready is not None and ready.audio_path.endswith(".mp3") and os.path.exists(ready.audio_path)
+    ctrl._executor.shutdown(wait=True)
+
+
+def test_controller_skips_empty_pages_and_pauses_at_end(tmp_dir):
+    os.makedirs(tmp_dir, exist_ok=True)
+    pdf_path = os.path.join(tmp_dir, "empty_mid.pdf")
+    with pymupdf.open() as doc:
+        p1 = doc.new_page()
+        p1.insert_textbox((72, 100, 540, 700), "Page one.", fontsize=12)
+        doc.new_page()
+        p3 = doc.new_page()
+        p3.insert_textbox((72, 100, 540, 700), "Page three.", fontsize=12)
+        doc.save(pdf_path)
+
+    ctrl = PlaybackController(_cfg(tmp_dir, cache_enabled=False), FakeEngine(), "fake", "v1", is_local_engine=True)
+    ctrl.load_pdf(pdf_path)
+    ctrl.play()
+
+    assert ctrl.next_position() == (3, 0)
+    ctrl.sentence_audio_ended()
+    assert (ctrl.current_page, ctrl.current_index) == (3, 0)
+    assert ctrl.state == "PLAYING"
+
+    ctrl.prev_sentence()
+    assert (ctrl.current_page, ctrl.current_index) == (1, 0)
+
+    ctrl.next_sentence()
+    assert (ctrl.current_page, ctrl.current_index) == (3, 0)
+    ctrl.sentence_audio_ended()
+    assert ctrl.state == "PAUSED"
+    ctrl._executor.shutdown(wait=True)
+
+
+def test_controller_stale_doc_does_not_poison_new_doc(tmp_dir):
+    entered = threading.Event()
+    release = threading.Event()
+
+    class BlockingFirstEngine(FakeEngine):
+        def synthesize(self, text, out_path):
+            if "First document" in text:
+                entered.set()
+                release.wait(timeout=5)
+            return super().synthesize(text, out_path)
+
+    ctrl = PlaybackController(_cfg(tmp_dir, buffer_ahead=0), BlockingFirstEngine(), "fake", "v1", is_local_engine=True)
+    ctrl.load_text("First document.")
+    assert entered.wait(timeout=2)
+
+    ctrl.load_text("Second document.")
+    release.set()
+    for _ in range(40):
+        if ctrl.get_ready(1, 0):
+            break
+        time.sleep(0.05)
+
+    ready = ctrl.get_ready(1, 0)
+    assert ready is not None
+    _, meta_path = ctrl.cache._paths(ctrl.sentences_for(1)[0])
+    with open(meta_path, encoding="utf-8") as f:
+        assert json.load(f)["text"] == "Second document."
+    ctrl._executor.shutdown(wait=True)
+
+
+def test_fastapi_endpoints_and_subpath(tmp_dir, pdf_path):
+    ctrl = PlaybackController(
+        _cfg(tmp_dir, extractor="plain"), FakeEngine(with_timings=True), "fake", "v1", is_local_engine=True
+    )
+    app = create_app(ctrl, root_path="/pdf")
+    client = TestClient(app)
+
+    # Index, static ESM MIME types & subpath index
+    r_index = client.get("/")
+    assert r_index.status_code == 200 and 'window.__RD_BASE__ = "/pdf"' in r_index.text
+    assert "__RD_BASE__/" not in r_index.text
+    r_js = client.get("/static/app.js")
+    assert r_js.status_code == 200 and "javascript" in r_js.headers["content-type"]
+    r_mjs = client.get("/static/vendor/pdfjs/pdf.min.mjs")
+    assert r_mjs.status_code == 200 and "javascript" in r_mjs.headers["content-type"]
+    r_sub_info = client.get("/pdf/api/info")
+    assert r_sub_info.status_code == 200 and r_sub_info.json()["extractor"] == "plain"
+
+    seen_loading = []
+    unsub = ctrl.subscribe(lambda: seen_loading.append((ctrl.loading_status, ctrl.loading_progress)))
+
+    # Upload PDF
+    with open(pdf_path, "rb") as f:
+        r_up = client.post(
+            "/api/upload", files={"file": ("sample.pdf", f, "application/pdf")}, data={"extractor": "plain"}
+        )
+    unsub()
+    assert r_up.status_code == 200
+    snap = r_up.json()
+    assert snap["mode"] == "pdf" and snap["page_count"] == 3
+    assert snap["loading_status"] == "" and snap["loading_progress"] is None
+    assert any(st.startswith("Extracting") and pr == 0.2 for st, pr in seen_loading), seen_loading
+
+    # Document manifest & raw PDF endpoint
+    manifest = client.get("/api/document").json()
+    assert manifest["mode"] == "pdf" and len(manifest["pages"]) == 3
+    assert len(manifest["pages"][0]["sentences"][0]["word_boxes"]) > 0
+    r_pdf = client.get("/api/pdf")
+    assert r_pdf.status_code == 200 and r_pdf.headers["content-type"] == "application/pdf"
+
+    # Seek & wait for audio
+    r_seek = client.post("/api/seek", json={"page": 2, "idx": 1, "offset_ms": 50})
+    assert r_seek.status_code == 200 and r_seek.json()["state"] == "PLAYING"
+    for _ in range(40):
+        if ctrl.get_ready(2, 1):
+            break
+        time.sleep(0.05)
+    r_audio = client.get("/api/audio/2/1")
+    assert r_audio.status_code == 200
+
+    # Transport & Text Mode
+    assert client.post("/api/transport", json={"action": "pause"}).json()["state"] == "PAUSED"
+    r_text = client.post("/api/text", json={"text": "Hello from API. Second sentence."})
+    assert r_text.status_code == 200 and r_text.json()["mode"] == "text"
+    assert "Hello" in client.get("/api/document").json()["text_html"]
+
+    ctrl._executor.shutdown(wait=True)
 
 
 def run_all():
-    # two tests deliberately break the engine; their logged tracebacks are
-    # expected output and would otherwise bury the actual test results
     logging.getLogger("playback.controller").setLevel(logging.CRITICAL)
 
     with tempfile.TemporaryDirectory() as tmp_dir:
         pdf_path = os.path.join(tmp_dir, "sample.pdf")
         make_sample_pdf(pdf_path)
 
-        test_segmentation()
-        print("ok: segmentation")
-        test_segmentation_ignores_line_wraps()
-        print("ok: segmentation ignores line wraps")
-        test_segmentation_et_al_is_not_a_sentence_break()
-        print("ok: segmentation handles 'et al.' correctly")
-        test_segmentation_markdown_blocks()
-        print("ok: segmentation markdown blocks")
-        test_strip_html_tags()
-        print("ok: strip html tags, keep content")
-        test_inline_markdown()
-        print("ok: inline markdown strip + render")
-        test_inline_markdown_passes_do_not_corrupt_each_other()
-        print("ok: inline markdown passes don't corrupt each other")
-        test_word_wrapping_preserves_text_and_markup()
-        print("ok: word wrapping preserves text and markup")
-        test_align_timings_to_words()
-        print("ok: timings align to word indices")
+        test_text_segmentation()
+        print("ok: text segmentation")
         test_plain_text_literal_markup_chars_survive_intact()
         print("ok: plain-text literal markup chars survive intact")
+        test_coordinate_segmentation_dehyphenation_and_boxes()
+        print("ok: coordinate segmentation, de-hyphenation, and word/sentence boxes")
+        test_rotated_pdf_coordinates_and_headers(os.path.join(tmp_dir, "rot"))
+        print("ok: rotated PDF coordinates normalized")
+        test_extractors_strip_headers_footers_without_dropping_sparse_body(os.path.join(tmp_dir, "hf"))
+        print("ok: header/footer stripper keeps sparse body text")
+        test_pymupdf_layout_multicolumn_and_scanned_ocr(os.path.join(tmp_dir, "ocr"))
+        print("ok: pymupdf-layout multi-column order and scanned OCR fallback")
         test_chunking()
         print("ok: chunking")
         test_cache_roundtrip(os.path.join(tmp_dir, "cache1"))
@@ -576,22 +627,30 @@ def run_all():
         print("ok: cache entry invalidated when sentence text changes")
         test_legacy_cache_entry_is_kept_when_its_word_timings_still_match(os.path.join(tmp_dir, "cache1c"))
         print("ok: legacy cache entry kept when word timings still match")
+        test_align_timings_to_words()
+        print("ok: timings align to word indices")
         test_controller_seek_bumps_generation_but_keeps_ready_audio(os.path.join(tmp_dir, "cache2"), pdf_path)
         print("ok: seek bumps generation but keeps ready audio")
         test_controller_records_synthesis_failure(os.path.join(tmp_dir, "cache2a"), pdf_path)
         print("ok: synthesis failure recorded and surfaced")
         test_controller_survives_dead_engine_at_startup(os.path.join(tmp_dir, "cache2d"))
-        print("ok: dead engine at startup degrades to a warning")
-        test_controller_load_text(os.path.join(tmp_dir, "cache2f"), pdf_path)
-        print("ok: pasted text loads as a one-page document")
-        test_controller_next_position_crosses_page_boundary(os.path.join(tmp_dir, "cache2b"), pdf_path)
-        print("ok: next_position crosses page boundary, stops at document end")
-        test_panel_html_is_independent_of_playback_state(os.path.join(tmp_dir, "cache2e"), pdf_path)
-        print("ok: panel html independent of playback state")
+        print("ok: dead engine at startup degrades to warning")
+        test_controller_clears_old_extractor_cache_on_switch(os.path.join(tmp_dir, "cache4"), pdf_path)
+        print("ok: switching extractor clears old cache")
         test_controller_cache_hit_is_fast(os.path.join(tmp_dir, "cache3"), pdf_path)
         print("ok: cache-hit replay is fast")
-        test_controller_clears_old_converter_cache_on_switch(os.path.join(tmp_dir, "cache4"), pdf_path)
-        print("ok: switching converter clears old cache")
+        test_controller_load_text_and_mode_switch(os.path.join(tmp_dir, "cache2f"), pdf_path)
+        print("ok: text mode and PDF mode switch cleanly")
+        test_controller_next_position_crosses_page_boundary(os.path.join(tmp_dir, "cache2b"), pdf_path)
+        print("ok: next_position crosses page boundary, stops at document end")
+        test_controller_chunked_synthesis(os.path.join(tmp_dir, "chunked"))
+        print("ok: chunked synthesis produces cached mp3")
+        test_controller_skips_empty_pages_and_pauses_at_end(os.path.join(tmp_dir, "empty"))
+        print("ok: empty pages skipped and playback pauses at end")
+        test_controller_stale_doc_does_not_poison_new_doc(os.path.join(tmp_dir, "stale"))
+        print("ok: stale doc synthesis cannot poison new doc")
+        test_fastapi_endpoints_and_subpath(os.path.join(tmp_dir, "api"), pdf_path)
+        print("ok: FastAPI endpoints and subpath prefix middleware")
 
     print("ALL TESTS PASSED")
 

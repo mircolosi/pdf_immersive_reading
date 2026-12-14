@@ -1,40 +1,459 @@
-/* Injected verbatim via gr.Blocks.launch(head=...) alongside highlight.js.
-   Kept in its own file rather than inside a Python f-string: every brace in
-   an f-string has to be doubled, which made this unreadable and unlintable. */
-
-.text-panel { font-size: 0.85rem; line-height: 1.7; white-space: pre-wrap; }
-.sentence { cursor: pointer; }
-.word { cursor: pointer; }
-
-/* Only the spoken word is highlighted. There was also a whole-sentence
-   highlight; it was applied once per sentence from a JS variable, so any panel
-   re-render silently dropped it mid-playback with nothing to restore it. Word
-   highlighting has no such state — it is re-derived from the DOM every frame. */
-.word.active-word { background: #ff9d3c; border-radius: 2px; }
-
-/* pulsing dot after a sentence still being synthesized */
-.sentence[data-pending="1"]::after {
-  content: " \25CF"; color: #999; animation: rd-pulse 1s infinite;
+:root {
+  --bg: #eef1f5;
+  --surface: #ffffff;
+  --surface-alt: #f8fafc;
+  --border: #d8dee6;
+  --border-subtle: #eef2f6;
+  --text: #0f172a;
+  --text-muted: #475569;
+  --accent: #2563eb;
+  --accent-soft: rgba(37, 99, 235, 0.12);
+  --word-active: #ff9d3c;
+  --sent-active: rgba(255, 224, 130, 0.45);
+  --text-sent-active: rgba(255, 224, 130, 0.35);
+  --danger: #dc2626;
+  --warning-bg: #fef3c7;
+  --warning-border: #f59e0b;
+  --warning-text: #78350f;
 }
-@keyframes rd-pulse { 50% { opacity: 0.2; } }
 
-/* a sentence whose synthesis failed — struck through, so it's obvious why
-   playback stopped there instead of the panel just sitting silent */
-.sentence[data-error="1"] { text-decoration: line-through wavy #e53e3e; }
+:root[data-theme="dark"] {
+  --bg: #0b1120;
+  --surface: #111827;
+  --surface-alt: #1e293b;
+  --border: #334155;
+  --border-subtle: #1e293b;
+  --text: #e2e8f0;
+  --text-muted: #94a3b8;
+  --accent: #3b82f6;
+  --accent-soft: rgba(59, 130, 246, 0.2);
+  --text-sent-active: rgba(255, 224, 130, 0.2);
+  --warning-bg: #451a03;
+  --warning-border: #d97706;
+  --warning-text: #fde68a;
+  color-scheme: dark;
+}
 
-/* Gradio's visible=False unmounts the component entirely, which breaks the
-   JS -> Python bridge buttons; hide them with CSS so they stay in the DOM. */
-.rd-hidden { display: none !important; }
+* {
+  box-sizing: border-box;
+}
 
-.sentence.heading { margin: 0.6em 0 0.3em; }
-.sentence.list-item { display: block; margin-left: 1.2em; }
-.text-panel code { background: rgba(127,127,127,0.15); padding: 0 0.3em; border-radius: 3px; }
-.text-panel a { color: #3182ce; }
+html, body {
+  margin: 0;
+  padding: 0;
+  height: 100%;
+  font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  color: var(--text);
+  background: var(--bg);
+}
 
-#rd-page-image img { cursor: zoom-in; }
-#rd-zoom-lens {
-  position: fixed; width: 960px; height: 540px; border-radius: 8px;
-  border: 2px solid rgba(0,0,0,0.4); box-shadow: 0 2px 10px rgba(0,0,0,0.35);
-  background-repeat: no-repeat; background-color: #fff;
-  pointer-events: none; z-index: 9999; display: none;
+#rd-app {
+  display: flex;
+  flex-direction: column;
+  height: 100dvh;
+  overflow: hidden;
+}
+
+.hidden {
+  display: none !important;
+}
+
+/* ---- Toolbar ---- */
+
+.rd-toolbar {
+  flex: 0 0 auto;
+  background: var(--surface);
+  border-bottom: 1px solid var(--border);
+  box-shadow: 0 1px 4px rgba(15, 23, 42, 0.06);
+  z-index: 20;
+}
+
+.rd-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.6rem;
+  padding: 0.45rem 1rem;
+}
+
+.rd-bar-top {
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.rd-brand {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+}
+
+.rd-logo {
+  width: 1.65rem;
+  height: 1.65rem;
+}
+
+.rd-title {
+  font-weight: 700;
+  font-size: 1rem;
+  letter-spacing: -0.01em;
+}
+
+.rd-badge {
+  font-size: 0.78rem;
+  color: var(--text-muted);
+  background: var(--surface-alt);
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  padding: 0.15rem 0.55rem;
+}
+
+.rd-actions,
+.rd-transport,
+.rd-view-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.45rem;
+}
+
+.rd-tabs {
+  display: inline-flex;
+  background: var(--surface-alt);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 2px;
+}
+
+.rd-tab {
+  border: none;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 0.84rem;
+  font-weight: 600;
+  padding: 0.28rem 0.7rem;
+  border-radius: 4px;
+  cursor: pointer;
+}
+
+.rd-tab.active {
+  background: var(--surface);
+  color: var(--text);
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.1);
+}
+
+.rd-btn {
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text);
+  border-radius: 6px;
+  padding: 0.34rem 0.7rem;
+  font-size: 0.85rem;
+  font-weight: 500;
+  cursor: pointer;
+  line-height: 1.2;
+  user-select: none;
+}
+
+.rd-btn:hover {
+  background: var(--surface-alt);
+}
+
+.rd-btn.active {
+  background: var(--accent-soft);
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+.rd-btn-primary {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #fff;
+}
+
+.rd-btn-primary:hover {
+  background: #1d4ed8;
+}
+
+.rd-icon-btn {
+  min-width: 2.2rem;
+  text-align: center;
+  padding: 0.34rem 0.45rem;
+}
+
+.rd-play-btn {
+  min-width: 2.6rem;
+  font-weight: 700;
+}
+
+.rd-field {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  font-size: 0.82rem;
+  color: var(--text-muted);
+}
+
+.rd-field select,
+#rd-zoom-select,
+#rd-page-input {
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text);
+  border-radius: 6px;
+  padding: 0.28rem 0.45rem;
+  font-size: 0.84rem;
+}
+
+.rd-page-nav {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  font-size: 0.84rem;
+  color: var(--text-muted);
+  margin-left: 0.35rem;
+}
+
+#rd-page-input {
+  width: 3.4rem;
+  text-align: center;
+}
+
+.rd-progress {
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+  padding: 0.35rem 1rem;
+  background: var(--surface-alt);
+  border-top: 1px solid var(--border-subtle);
+}
+
+.rd-progress-track {
+  flex: 1 1 auto;
+  height: 6px;
+  background: var(--border);
+  border-radius: 999px;
+  overflow: hidden;
+}
+
+.rd-progress-bar {
+  height: 100%;
+  width: 0%;
+  background: var(--accent);
+  border-radius: 999px;
+  transition: width 160ms ease;
+}
+
+.rd-progress-text {
+  font-size: 0.8rem;
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+
+.rd-warning {
+  background: var(--warning-bg);
+  border-top: 1px solid var(--warning-border);
+  color: var(--warning-text);
+  font-size: 0.84rem;
+  padding: 0.38rem 1rem;
+}
+
+/* ---- Main Stages ---- */
+
+#rd-viewport {
+  flex: 1 1 auto;
+  min-height: 0;
+  position: relative;
+  display: flex;
+}
+
+.rd-stage {
+  flex: 1 1 auto;
+  overflow: auto;
+  padding: 1.25rem;
+}
+
+.rd-empty-card {
+  max-width: 520px;
+  margin: 4rem auto;
+  padding: 2rem;
+  background: var(--surface);
+  border: 1px dashed var(--border);
+  border-radius: 12px;
+  text-align: center;
+}
+
+.rd-empty-title {
+  margin: 0 0 0.5rem;
+  font-size: 1.1rem;
+  font-weight: 600;
+}
+
+.rd-empty-sub {
+  margin: 0;
+  color: var(--text-muted);
+  font-size: 0.92rem;
+  line-height: 1.5;
+}
+
+/* ---- PDF Pages & SVG Overlay ---- */
+
+.pdf-pages {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 1.1rem;
+}
+
+.pdf-page {
+  position: relative;
+  background: #ffffff;
+  box-shadow: 0 4px 18px rgba(15, 23, 42, 0.14);
+  border-radius: 3px;
+  overflow: hidden;
+  flex-shrink: 0;
+}
+
+:root[data-theme="dark"] .pdf-page {
+  filter: brightness(0.92);
+  box-shadow: 0 4px 20px rgba(0, 0, 0, 0.5);
+}
+
+.pdf-page canvas {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+
+.pdf-overlay {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  /* Keeps black PDF glyph ink sharp underneath translucent highlights */
+  mix-blend-mode: multiply;
+}
+
+.pdf-overlay .sentence-box {
+  fill: transparent;
+  cursor: pointer;
+  transition: fill 120ms ease;
+}
+
+.pdf-overlay .sentence.active-sentence .sentence-box {
+  fill: var(--sent-active);
+}
+
+.pdf-overlay .sentence[data-pending="1"] .sentence-box {
+  fill: rgba(148, 163, 184, 0.22);
+}
+
+.pdf-overlay .sentence[data-error="1"] .sentence-box {
+  fill: rgba(239, 68, 68, 0.18);
+  stroke: var(--danger);
+  stroke-width: 0.8;
+  stroke-dasharray: 3 2;
+}
+
+.pdf-overlay .word {
+  fill: transparent;
+  cursor: pointer;
+}
+
+.pdf-overlay .word:hover {
+  fill: rgba(37, 99, 235, 0.18);
+}
+
+.pdf-overlay .word.active-word {
+  fill: var(--word-active);
+}
+
+/* ---- Text Mode ---- */
+
+.rd-text-shell {
+  max-width: 820px;
+  margin: 0 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 1rem;
+}
+
+.rd-text-composer {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+  align-items: flex-end;
+}
+
+#rd-text-input {
+  width: 100%;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 0.75rem;
+  font: inherit;
+  font-size: 0.92rem;
+  resize: vertical;
+  background: var(--surface);
+  color: var(--text);
+}
+
+.rd-text-card {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 1.4rem 1.6rem;
+  box-shadow: 0 2px 10px rgba(15, 23, 42, 0.05);
+}
+
+.text-panel {
+  font-size: 0.96rem;
+  line-height: 1.75;
+  white-space: pre-wrap;
+}
+
+.text-panel .sentence,
+.text-panel .word {
+  cursor: pointer;
+}
+
+.text-panel .sentence.active-sentence {
+  background: var(--text-sent-active);
+  border-radius: 3px;
+}
+
+.text-panel .word.active-word {
+  background: var(--word-active);
+  color: #0f172a;
+  border-radius: 2px;
+}
+
+.text-panel .sentence[data-pending="1"]::after {
+  content: " \25CF";
+  color: #94a3b8;
+  animation: rd-pulse 1s infinite;
+}
+
+@keyframes rd-pulse {
+  50% { opacity: 0.2; }
+}
+
+.text-panel .sentence[data-error="1"] {
+  text-decoration: line-through wavy var(--danger);
+}
+
+/* ---- Drag-and-drop overlay ---- */
+
+.rd-drop-overlay {
+  position: fixed;
+  inset: 0;
+  background: rgba(37, 99, 235, 0.16);
+  border: 3px dashed var(--accent);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 1.4rem;
+  font-weight: 700;
+  color: var(--accent);
+  backdrop-filter: blur(2px);
+  z-index: 100;
+  pointer-events: none;
 }
