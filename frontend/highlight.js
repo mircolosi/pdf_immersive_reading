@@ -255,7 +255,7 @@
   // start. Routed through the server via a hidden textbox + button since
   // seeking may need a fresh synthesis (or a cache hit) before it can play.
   function setNativeValue(el, value) {
-    const setter = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, "value").set;
+    const setter = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(el), "value").set;
     setter.call(el, value);
     el.dispatchEvent(new Event("input", { bubbles: true }));
   }

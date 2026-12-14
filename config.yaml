@@ -37,4 +37,4 @@ cache:
 
 server:
   host: 127.0.0.1
-  port: 7860
+  port: 3320

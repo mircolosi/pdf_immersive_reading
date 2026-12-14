@@ -86,18 +86,25 @@ _SPEED_CHANGE_JS = (
 # kilobytes of HTML ~3x/second and destroying the live highlight classes on it.
 # Emit gr.skip() per output when nothing changed; in steady state that means
 # the timer pushes nothing at all between sentence boundaries.
-_last_pushed: dict[str, str | None] = {"panel": None, "control": None}
+_UNSET = object()
+_last_pushed: dict[str, object] = {
+    "panel": _UNSET,
+    "control": _UNSET,
+    "image": _UNSET,
+    "page_label": _UNSET,
+    "warning": _UNSET,
+}
 
 
 def _reset_panel_cache():
     """A browser reload mounts empty components while `_last_pushed` still
     holds what the *previous* page showed, so the next tick would skip the very
     update that refills them."""
-    _last_pushed["panel"] = None
-    _last_pushed["control"] = None
+    for slot in _last_pushed:
+        _last_pushed[slot] = _UNSET
 
 
-def _skip_if_unchanged(slot: str, value: str):
+def _skip_if_unchanged(slot: str, value):
     if _last_pushed[slot] == value:
         return gr.skip()
     _last_pushed[slot] = value
@@ -106,7 +113,7 @@ def _skip_if_unchanged(slot: str, value: str):
 
 def _audio_src(page: int, idx: int) -> str:
     result = controller.get_ready(page, idx)
-    return f"/gradio_api/file={result.audio_path}" if result else ""
+    return f"gradio_api/file={result.audio_path}" if result else ""
 
 
 def poll():
@@ -145,16 +152,19 @@ def poll():
         )
     control_html = _skip_if_unchanged("control", control)
 
-    page_label = f"Page {controller.current_page} / {controller.page_count}"
+    page_label = _skip_if_unchanged("page_label", f"Page {controller.current_page} / {controller.page_count}")
     error = controller.error_for(sentence.page_no, sentence.index_in_page) if sentence else None
-    warning = " | ".join(
-        w
-        for w in (
-            controller.rtf_warning,
-            controller.converter_warning,
-            f"⚠️ Synthesis failed for this sentence — {error}" if error else None,
-        )
-        if w
+    warning = _skip_if_unchanged(
+        "warning",
+        " | ".join(
+            w
+            for w in (
+                controller.rtf_warning,
+                controller.converter_warning,
+                f"⚠️ Synthesis failed for this sentence — {error}" if error else None,
+            )
+            if w
+        ),
     )
     return panel_out, control_html, page_label, warning
 
@@ -165,7 +175,7 @@ def poll():
 # a handler's return arity can't drift out of step with its `outputs=`.
 def _poll_with_image():
     image_path = controller.page_image_path(controller.current_page) if controller.pdf_path else None
-    return (image_path, *poll())
+    return (_skip_if_unchanged("image", image_path), *poll())
 
 
 def on_pdf_uploaded(file, converter_name):
@@ -200,12 +210,12 @@ def on_play_pause():
 
 def on_next_sentence():
     controller.next_sentence()
-    return poll()
+    return _poll_with_image()
 
 
 def on_prev_sentence():
     controller.prev_sentence()
-    return poll()
+    return _poll_with_image()
 
 
 def on_next_page():
@@ -220,7 +230,7 @@ def on_prev_page():
 
 def on_audio_ended():
     controller.sentence_audio_ended()
-    return poll()
+    return _poll_with_image()
 
 
 def on_seek(payload: str):
@@ -239,7 +249,7 @@ def on_seek(payload: str):
         logger.warning("ignoring malformed seek payload: %r", payload)
 
 
-_logo_src = f"/gradio_api/file={os.path.join(_HERE, 'docs', 'logo.svg')}"
+_logo_src = f"gradio_api/file={os.path.join(_HERE, 'docs', 'logo.svg')}"
 
 with gr.Blocks(title="PDF Immersive Reading") as demo:
     gr.HTML(
@@ -300,13 +310,13 @@ with gr.Blocks(title="PDF Immersive Reading") as demo:
     upload_btn.upload(on_pdf_uploaded, inputs=[upload_btn, converter_dropdown], outputs=IMAGE_OUTPUTS)
     read_text_btn.click(on_text_submit, inputs=[text_input], outputs=IMAGE_OUTPUTS)
     converter_dropdown.change(on_converter_change, inputs=[converter_dropdown], outputs=IMAGE_OUTPUTS)
-    next_page_btn.click(on_next_page, outputs=IMAGE_OUTPUTS)
-    prev_page_btn.click(on_prev_page, outputs=IMAGE_OUTPUTS)
+    next_page_btn.click(on_next_page, outputs=IMAGE_OUTPUTS, show_progress="hidden")
+    prev_page_btn.click(on_prev_page, outputs=IMAGE_OUTPUTS, show_progress="hidden")
 
-    play_pause_btn.click(on_play_pause, outputs=PANEL_OUTPUTS)
-    next_sent_btn.click(on_next_sentence, outputs=PANEL_OUTPUTS)
-    prev_sent_btn.click(on_prev_sentence, outputs=PANEL_OUTPUTS)
-    advance_btn.click(on_audio_ended, outputs=PANEL_OUTPUTS)
+    play_pause_btn.click(on_play_pause, outputs=PANEL_OUTPUTS, show_progress="hidden")
+    next_sent_btn.click(on_next_sentence, outputs=IMAGE_OUTPUTS, show_progress="hidden")
+    prev_sent_btn.click(on_prev_sentence, outputs=IMAGE_OUTPUTS, show_progress="hidden")
+    advance_btn.click(on_audio_ended, outputs=IMAGE_OUTPUTS, show_progress="hidden")
     seek_btn.click(on_seek, inputs=[seek_payload])
 
     speed_dropdown.change(fn=None, inputs=[speed_dropdown], js=_SPEED_CHANGE_JS)
@@ -341,5 +351,5 @@ if __name__ == "__main__":
         server_port=port,
         allowed_paths=[cache_dir_abs, os.path.join(_HERE, "docs")],
         head=_HEAD,
-        favicon_path="docs/logo.svg",
+        favicon_path=os.path.join(_HERE, "docs", "logo.svg"),
     )

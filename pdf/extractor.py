@@ -28,7 +28,8 @@ def extract_pages(pdf_path: str, strip_headers_footers: bool = True) -> list[str
         lines = [l for l in text.splitlines() if l.strip()]
         if lines:
             edge_lines.append(_normalize(lines[0]))
-            edge_lines.append(_normalize(lines[-1]))
+            if len(lines) > 1:
+                edge_lines.append(_normalize(lines[-1]))
 
     counts = Counter(edge_lines)
     threshold = len(raw_pages) / 2
@@ -37,6 +38,11 @@ def extract_pages(pdf_path: str, strip_headers_footers: bool = True) -> list[str
     cleaned_pages = []
     for text in raw_pages:
         lines = text.splitlines()
-        kept = [l for l in lines if not (l.strip() and _normalize(l) in repeated)]
-        cleaned_pages.append("\n".join(kept))
+        non_empty = [i for i, line in enumerate(lines) if line.strip()]
+        drop = set()
+        if non_empty:
+            for idx in (non_empty[0], non_empty[-1]):
+                if _normalize(lines[idx]) in repeated:
+                    drop.add(idx)
+        cleaned_pages.append("\n".join(line for i, line in enumerate(lines) if i not in drop))
     return cleaned_pages

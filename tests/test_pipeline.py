@@ -142,6 +142,10 @@ def test_inline_markdown():
     assert sents[0].text == "This is bold text."  # spoken/TTS text is clean
     assert sents[0].display_text == "This is **bold** text."  # raw markup kept for display
 
+    wiki = r"See [Wiki](https://en.wikipedia.org/wiki/Foo_(bar)) and \*lit\*."
+    assert strip_inline_markdown(wiki) == "See Wiki and *lit*."
+    assert '<a href="https://en.wikipedia.org/wiki/Foo_(bar)"' in render_inline_html(wiki)
+
 
 def test_inline_markdown_passes_do_not_corrupt_each_other():
     # Each pass rewrites the whole string, so whatever a pass emits is still on
@@ -194,7 +198,7 @@ def test_cache_roundtrip(tmp_dir):
     from models import Sentence, WordTiming
 
     cache = AudioCache(tmp_dir, "hash1", "fake", "v1")
-    sentence = Sentence(page_no=1, index_in_page=0, text="hi", char_start=0, char_end=2)
+    sentence = Sentence(page_no=1, index_in_page=0, text="hi")
     tmp_audio = tempfile.mktemp(suffix=".mp3")
     sf.write(tmp_audio, np.zeros(1600, dtype="float32"), 16000)
     result = AudioResult(
@@ -213,7 +217,7 @@ def test_cache_miss_when_sentence_text_changed(tmp_dir):
     from models import Sentence, WordTiming
 
     cache = AudioCache(tmp_dir, "hash1", "fake", "v1")
-    stale = Sentence(page_no=1, index_in_page=0, text="The result<sup>2</sup> was.", char_start=0, char_end=27)
+    stale = Sentence(page_no=1, index_in_page=0, text="The result<sup>2</sup> was.")
     tmp_audio = tempfile.mktemp(suffix=".mp3")
     sf.write(tmp_audio, np.zeros(1600, dtype="float32"), 16000)
     cache.put(
@@ -229,7 +233,7 @@ def test_cache_miss_when_sentence_text_changed(tmp_dir):
     # same page/index — same cache path — but the segmenter now produces
     # clean text: replaying the old entry would speak the markup and
     # re-render the panel from its stale word timings
-    fresh = Sentence(page_no=1, index_in_page=0, text="The result2 was.", char_start=0, char_end=16)
+    fresh = Sentence(page_no=1, index_in_page=0, text="The result2 was.")
     assert cache.get(fresh) is None
     assert cache.get(stale) is not None
 
@@ -260,15 +264,15 @@ def test_legacy_cache_entry_is_kept_when_its_word_timings_still_match(tmp_dir):
                 f,
             )
 
-    unchanged = Sentence(page_no=1, index_in_page=0, text="The result2 was.", char_start=0, char_end=16)
+    unchanged = Sentence(page_no=1, index_in_page=0, text="The result2 was.")
     write_legacy_entry(unchanged, ["The", "result2", "was."])
     assert cache.get(unchanged) is not None  # replayed, no re-synthesis
 
-    changed = Sentence(page_no=2, index_in_page=0, text="The result2 was.", char_start=0, char_end=16)
+    changed = Sentence(page_no=2, index_in_page=0, text="The result2 was.")
     write_legacy_entry(changed, ["The", "result", "sup", "2", "sup", "was."])  # spoke the markup
     assert cache.get(changed) is None
 
-    no_evidence = Sentence(page_no=3, index_in_page=0, text="No timings here.", char_start=0, char_end=16)
+    no_evidence = Sentence(page_no=3, index_in_page=0, text="No timings here.")
     audio_path, meta_path = cache._paths(no_evidence)
     sf.write(audio_path, np.zeros(1600, dtype="float32"), 16000)
     with open(meta_path, "w", encoding="utf-8") as f:
@@ -364,6 +368,7 @@ def test_controller_clears_old_converter_cache_on_switch(tmp_dir, pdf_path):
     assert os.path.isdir(old_cache_dir)
 
     ctrl.load_pdf(pdf_path, converter_name="pymupdf4llm")
+    ctrl._executor.shutdown(wait=True)
     assert not os.path.exists(old_cache_dir), "old converter's cache must be removed after switching"
     assert os.path.isdir(ctrl.cache.dir)
     assert ctrl.cache.dir != old_cache_dir
@@ -539,6 +544,159 @@ def test_panel_html_is_independent_of_playback_state(tmp_dir, pdf_path):
     assert ctrl.render_text_panel_html() != before
 
 
+def test_inline_markdown_blocks_unsafe_links():
+    out = render_inline_html("Click [here](javascript:void0) or [ok](https://example.com).")
+    assert 'href="javascript:' not in out
+    assert out.count("<a ") == 1 and "https://example.com" in out
+
+    nested = render_inline_html("Bad [xss](javascript:alert(1)).")
+    assert "<a " not in nested
+
+
+def test_extract_pages_strips_headers_footers_only(tmp_dir):
+    import pymupdf
+
+    from pdf.extractor import extract_pages
+
+    os.makedirs(tmp_dir, exist_ok=True)
+    pdf_path = os.path.join(tmp_dir, "hf.pdf")
+    doc = pymupdf.open()
+    for p in range(1, 4):
+        page = doc.new_page()
+        page.insert_textbox((72, 72, 540, 720), f"Header\n42\nBody text on page {p}.\n{p}", fontsize=12)
+    doc.save(pdf_path)
+
+    pages = extract_pages(pdf_path, strip_headers_footers=True)
+    assert len(pages) == 3
+    for p, text in enumerate(pages, start=1):
+        lines = [line.strip() for line in text.splitlines() if line.strip()]
+        assert "Header" not in lines
+        assert "42" in lines
+        assert f"Body text on page {p}." in lines
+        assert str(p) not in lines
+
+
+def test_controller_chunked_synthesis(tmp_dir, pdf_path):
+    config = {
+        "cache": {"dir": tmp_dir, "enabled": True},
+        "pdf": {"render_dpi": 72, "strip_repeated_headers_footers": False, "converter": "plain"},
+        "playback": {"buffer_ahead": 0, "split_long_sentences_over_chars": 15},
+    }
+    ctrl = PlaybackController(config, FakeEngine(), "fake", "v1", is_local_engine=True)
+    ctrl.load_text("First clause, second clause, third clause.")
+    for _ in range(40):
+        if ctrl.get_ready(1, 0):
+            break
+        time.sleep(0.05)
+    ready = ctrl.get_ready(1, 0)
+    assert ready is not None
+    assert ready.audio_path.endswith(".mp3")
+    assert os.path.exists(ready.audio_path)
+    ctrl._executor.shutdown(wait=True)
+
+
+def test_controller_skips_empty_pages_and_pauses_at_end(tmp_dir):
+    import pymupdf
+
+    os.makedirs(tmp_dir, exist_ok=True)
+    pdf_path = os.path.join(tmp_dir, "empty_mid.pdf")
+    doc = pymupdf.open()
+    p1 = doc.new_page()
+    p1.insert_textbox((72, 100, 540, 700), "Page one.", fontsize=12)
+    doc.new_page()  # empty page 2
+    p3 = doc.new_page()
+    p3.insert_textbox((72, 100, 540, 700), "Page three.", fontsize=12)
+    doc.save(pdf_path)
+
+    config = {
+        "cache": {"dir": tmp_dir, "enabled": False},
+        "pdf": {"render_dpi": 72, "strip_repeated_headers_footers": False, "converter": "plain"},
+        "playback": {"buffer_ahead": 1, "split_long_sentences_over_chars": 1000},
+    }
+    ctrl = PlaybackController(config, FakeEngine(), "fake", "v1", is_local_engine=True)
+    ctrl.load_pdf(pdf_path)
+    ctrl.play()
+
+    assert ctrl.next_position() == (3, 0)
+    ctrl.sentence_audio_ended()
+    assert (ctrl.current_page, ctrl.current_index) == (3, 0)
+    assert ctrl.state == "PLAYING"
+
+    ctrl.prev_sentence()
+    assert (ctrl.current_page, ctrl.current_index) == (1, 0)
+
+    ctrl.next_sentence()
+    assert (ctrl.current_page, ctrl.current_index) == (3, 0)
+    ctrl.sentence_audio_ended()
+    assert ctrl.state == "PAUSED"
+    ctrl._executor.shutdown(wait=True)
+
+
+def test_controller_stale_doc_does_not_poison_new_doc(tmp_dir):
+    import threading
+
+    entered = threading.Event()
+    release = threading.Event()
+
+    class BlockingFirstEngine(FakeEngine):
+        def synthesize(self, text, out_path):
+            if "First document" in text:
+                entered.set()
+                release.wait(timeout=5)
+            return super().synthesize(text, out_path)
+
+    config = {
+        "cache": {"dir": tmp_dir, "enabled": True},
+        "pdf": {"render_dpi": 72, "strip_repeated_headers_footers": False, "converter": "plain"},
+        "playback": {"buffer_ahead": 0, "split_long_sentences_over_chars": 1000},
+    }
+    ctrl = PlaybackController(config, BlockingFirstEngine(), "fake", "v1", is_local_engine=True)
+    ctrl.load_text("First document.")
+    assert entered.wait(timeout=2)
+
+    ctrl.load_text("Second document.")
+    release.set()
+    for _ in range(40):
+        if ctrl.get_ready(1, 0):
+            break
+        time.sleep(0.05)
+
+    ready = ctrl.get_ready(1, 0)
+    assert ready is not None
+    cached = ctrl.cache.get(ctrl.sentences_for(1)[0])
+    assert cached is not None
+    assert "Second document." in (cached.sentence_key or "") or ctrl.sentences_for(1)[0].text == "Second document."
+    # Verify the cache sidecar actually belongs to Second document, not First document
+    import json
+
+    _, meta_path = ctrl.cache._paths(ctrl.sentences_for(1)[0])
+    with open(meta_path, encoding="utf-8") as f:
+        assert json.load(f)["text"] == "Second document."
+    ctrl._executor.shutdown(wait=True)
+
+
+def test_panel_html_not_poisoned_by_poll_during_load(tmp_dir, pdf_path):
+    config = {
+        "cache": {"dir": tmp_dir, "enabled": False},
+        "pdf": {"render_dpi": 72, "strip_repeated_headers_footers": False, "converter": "plain"},
+        "playback": {"buffer_ahead": 1, "split_long_sentences_over_chars": 1000},
+    }
+    ctrl = PlaybackController(config, FakeEngine(), "fake", "v1", is_local_engine=True)
+    orig_extract = ctrl.converter.extract_markdown_pages
+
+    def extract_and_poll(path):
+        assert ctrl.render_text_panel_html() == '<div class="text-panel"></div>'
+        return orig_extract(path)
+
+    ctrl.converter.extract_markdown_pages = extract_and_poll
+    ctrl.load_pdf(pdf_path)
+
+    html = ctrl.render_text_panel_html()
+    assert 'class="word"' in html
+    assert "Sentence" in html and "one" in html
+    ctrl._executor.shutdown(wait=True)
+
+
 def run_all():
     # two tests deliberately break the engine; their logged tracebacks are
     # expected output and would otherwise bury the actual test results
@@ -592,6 +750,18 @@ def run_all():
         print("ok: cache-hit replay is fast")
         test_controller_clears_old_converter_cache_on_switch(os.path.join(tmp_dir, "cache4"), pdf_path)
         print("ok: switching converter clears old cache")
+        test_inline_markdown_blocks_unsafe_links()
+        print("ok: inline markdown blocks unsafe links")
+        test_extract_pages_strips_headers_footers_only(os.path.join(tmp_dir, "hf"))
+        print("ok: header/footer stripper keeps body numbers")
+        test_controller_chunked_synthesis(os.path.join(tmp_dir, "chunked"), pdf_path)
+        print("ok: chunked synthesis produces cached mp3")
+        test_controller_skips_empty_pages_and_pauses_at_end(os.path.join(tmp_dir, "empty"))
+        print("ok: empty pages skipped and playback pauses at end")
+        test_controller_stale_doc_does_not_poison_new_doc(os.path.join(tmp_dir, "stale"))
+        print("ok: stale doc synthesis cannot poison new doc")
+        test_panel_html_not_poisoned_by_poll_during_load(os.path.join(tmp_dir, "poll_load"), pdf_path)
+        print("ok: panel html not poisoned by poll during load")
 
     print("ALL TESTS PASSED")
 

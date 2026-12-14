@@ -8,8 +8,6 @@ class Sentence:
     page_no: int
     index_in_page: int
     text: str  # cleaned, speakable — no markdown markup — used for TTS
-    char_start: int
-    char_end: int
     display_text: str = ""  # original, with inline markdown markup — for rendering
     block_type: str = "paragraph"  # "paragraph" | "heading" | "list_item"
     heading_level: int = 0  # 1-6 for headings, unused otherwise

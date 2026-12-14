@@ -15,11 +15,14 @@ dependencies = [
     "pymupdf>=1.24",
     "pysbd>=0.3.4",
     "edge-tts>=6.1",
+    "anyio>=4.0",
     "soundfile>=0.12",
-    "pydub>=0.25",
     "pyyaml>=6.0",
     "numpy>=1.26",
     "pymupdf4llm>=0.0.17",
+    "markdown-it-py>=3.0",
+    "rapidocr>=3.9.2",
+    "onnxruntime>=1.17"
 ]
 
 [project.urls]
@@ -53,7 +56,7 @@ build-backend = "setuptools.build_meta"
 packages = []
 
 [tool.ruff]
-line-length = 100
+line-length = 120
 target-version = "py312"
 
 [tool.ruff.lint]

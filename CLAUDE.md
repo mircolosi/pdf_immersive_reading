@@ -5,30 +5,38 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 ## Commands
 
 ```bash
-# Setup (default: edge-tts + plain/pymupdf4llm converters, no ML models)
+# Setup with uv (uses uv.lock)
+uv sync
+
+# Or with venv + pip (default: edge-tts + plain/pymupdf4llm converters, no ML models)
 python3 -m venv .venv
-.venv/bin/pip install -r requirements.txt
+.venv/bin/pip install -e .
 
 # Optional extras (Kokoro/XTTS engines, MarkItDown/Docling/marker converters)
-.venv/bin/pip install -r requirements-optional.txt   # all
-.venv/bin/pip install kokoro                          # tts.engine: kokoro
-.venv/bin/pip install coqui-tts                        # tts.engine: xtts
-.venv/bin/pip install docling                          # converter: docling
-.venv/bin/pip install marker-pdf                       # converter: marker
-.venv/bin/pip install "markitdown[pdf]"                # converter: markitdown
+.venv/bin/pip install -e ".[all]"       # all
+.venv/bin/pip install -e ".[kokoro]"    # tts.engine: kokoro
+.venv/bin/pip install -e ".[xtts]"      # tts.engine: xtts
+.venv/bin/pip install -e ".[docling]"   # converter: docling
+.venv/bin/pip install -e ".[marker]"    # converter: marker
+.venv/bin/pip install -e ".[markitdown]" # converter: markitdown
 
 # Run the app
-.venv/bin/python app.py    # http://127.0.0.1:7860
+uv run app.py              # http://127.0.0.1:3320
 
 # Run the self-check suite (only test file, no pytest — plain asserts)
-.venv/bin/python tests/test_pipeline.py
+uv run tests/test_pipeline.py
 
-# Docker (installs requirements.txt only — the lightweight default setup)
-docker build -t pdf-active-reader .
-docker run -p 7860:7860 -e PORT=7860 pdf-active-reader
+# Lint / format (configured in pyproject.toml)
+uv run ruff check .
+uv run ruff format --check .
+
+# Docker (default port 3320; pass --build-arg EXTRAS=... for optional backends)
+docker build -t pdf-immersive-reading .
+docker run -p 3320:3320 pdf-immersive-reading
+docker compose up --build
 ```
 
-There is no separate lint/build step. `tests/test_pipeline.py` is a single
+`tests/test_pipeline.py` is a single
 runnable script (`if __name__ == "__main__": run_all()`), not pytest-based —
 run it directly, not via `pytest`. It uses a fake in-process TTS engine, so
 it makes no network calls and runs in a few seconds.
@@ -157,15 +165,13 @@ by `PlaybackController.render_text_panel_html()` to render bold/italic/code/
 links via `render_inline_html` for any converter except `plain`
 (`controller.render_markdown` property gates this).
 
-`render_inline_html` and `strip_inline_markdown` run their passes through a
-`_Stash`: every pass rewrites the whole string, so whatever an earlier pass
-emitted is still matchable by a later one. That corrupted real output — the `_`
-in a link's own `target="_blank"` paired with any later underscore in the
-sentence and swallowed the `<a>` tag, and inline-code content was re-read as
-bold/italic. Stashed fragments (whole code spans, link opening tags) sit behind
-a private-use-character placeholder until the end. Underscore emphasis also
-requires non-word characters on the outside per CommonMark, so
-`variable_name_here` isn't italicized — snake_case is common in these PDFs.
+`render_inline_html` and `strip_inline_markdown` use `markdown-it-py`
+(`MarkdownIt("commonmark", {"html": False})`) so inline code spans, links
+(with `target="_blank" rel="noopener"`), and CommonMark emphasis rules
+(ignoring intraword underscores like `variable_name_here`) are handled
+without regex cross-talk or unsafe raw HTML. `strip_html_tags` uses
+`html.parser.HTMLParser` (`_HTMLStripper`) to drop HTML tags/entities
+while preserving inner text.
 
 ### Render/state split — why the panel never re-renders during playback
 
@@ -265,7 +271,7 @@ Handlers all end by publishing the same state through `poll()` or
 `Blocks` are matched to those two arities, so a handler's return tuple can't
 drift out of step with its `outputs=` (which fails silently at runtime).
 
-`/gradio_api/file=<path>` is Gradio 6's static file route (not `/file=`,
-which was the old route in earlier Gradio versions) — used both for serving
-synthesized audio and page images, gated by `allowed_paths=[cache_dir_abs]`
-passed to `launch()`.
+`gradio_api/file=<path>` is Gradio 6's static file route (relative, without a
+leading `/`, so `GRADIO_ROOT_PATH` subpath deployments resolve assets
+correctly) — used both for serving synthesized audio and page images, gated by
+`allowed_paths=[cache_dir_abs, docs_dir]` passed to `launch()`.

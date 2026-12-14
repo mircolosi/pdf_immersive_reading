@@ -33,11 +33,11 @@ logger = logging.getLogger(__name__)
 _CALIBRATION_TEXT = "The quick brown fox jumps over the lazy dog near the riverbank."
 
 
-def _new_temp_audio(suffix: str = ".mp3") -> str:
+def _new_temp_audio(suffix: str = ".mp3", dir: str | None = None) -> str:
     """A closed, exclusively-created temp path. tempfile.mktemp() is deprecated
     (it returns a name nothing holds, so anything may claim it in between);
     mkstemp creates the file itself and we only need its path."""
-    fd, path = tempfile.mkstemp(suffix=suffix)
+    fd, path = tempfile.mkstemp(suffix=suffix, dir=dir)
     os.close(fd)
     return path
 
@@ -68,7 +68,6 @@ class PlaybackController:
         # text is not markdown, so inline markup must stay literal.
         self.text_mode = False
         self.cache: AudioCache | None = None
-        self.pages_text: list[str] = []
         self.sentences_by_page: dict[int, list[Sentence]] = {}
         # page -> rendered panel HTML. Valid until the sentence list changes,
         # which is the only thing the panel now depends on.
@@ -80,6 +79,7 @@ class PlaybackController:
         self.state = "IDLE"  # IDLE | LOADING | PLAYING | PAUSED
 
         self._generation = 0
+        self._doc_version = 0
         self._ready: dict[tuple[int, int], AudioResult] = {}
         # (page, index) -> generation of the task currently synthesizing it.
         # Tagging by generation instead of using a plain set is what lets a
@@ -132,6 +132,9 @@ class PlaybackController:
 
     def load_pdf(self, pdf_path: str, converter_name: str | None = None):
         self.state = "LOADING"
+        with self._lock:
+            self._doc_version += 1
+            self._generation += 1
         self.text_mode = False
         self.pdf_path = pdf_path
         self.pdf_hash = sha256_file(pdf_path)
@@ -148,22 +151,22 @@ class PlaybackController:
             self.cache_root, self.pdf_hash, f"{self.engine_name}__{self.converter_name}", self.voice
         )
 
+        pages_text = self.converter.extract_markdown_pages(pdf_path)
         if switched_converter:
             old_cache_dir = os.path.join(self.cache_root, self.pdf_hash, f"{self.engine_name}__{old_converter_name}")
             shutil.rmtree(old_cache_dir, ignore_errors=True)
-
-        self.pages_text = self.converter.extract_markdown_pages(pdf_path)
-        self.page_count = len(self.pages_text)
         self.converter_warning = (
             None
             if self.converter.supports_pages
             else f"{self.converter_name} does not support per-page navigation — "
             "the whole document is shown as one page; page-image navigation is disabled."
         )
-        self.sentences_by_page = {}
-        for i, text in enumerate(self.pages_text, start=1):
-            self.sentences_by_page[i] = segment_page(text, i, self.converter.produces_inline_markdown)
-
+        sentences_by_page = {
+            i: segment_page(text, i, self.converter.produces_inline_markdown)
+            for i, text in enumerate(pages_text, start=1)
+        }
+        self.sentences_by_page = sentences_by_page
+        self.page_count = len(pages_text)
         self.current_page = 1
         self.current_index = 0
         self._reset_queue()
@@ -181,7 +184,6 @@ class PlaybackController:
         self.pdf_hash = hashlib.sha256(text.encode("utf-8")).hexdigest()
         self.cache = AudioCache(self.cache_root, self.pdf_hash, f"{self.engine_name}__text", self.voice)
 
-        self.pages_text = [text]
         self.page_count = 1
         self.converter_warning = None
         self.sentences_by_page = {1: segment_page(text, 1, False)}
@@ -228,6 +230,9 @@ class PlaybackController:
         the next clip the instant the current one ends, without waiting for
         the ended -> advance-button -> Python -> Timer round trip."""
         positions = self._upcoming_positions(2)
+        cur = (self.current_page, self.current_index)
+        if positions and positions[0] != cur:
+            return positions[0]
         return positions[1] if len(positions) > 1 else None
 
     # ---- synthesis / prefetch ----------------------------------------
@@ -252,6 +257,7 @@ class PlaybackController:
         every memoized result and recorded error is stale."""
         self._panel_html_cache.clear()
         with self._lock:
+            self._doc_version += 1
             self._ready.clear()
             self._errors.clear()
             stale_files, self._temp_files = self._temp_files, []
@@ -318,44 +324,67 @@ class PlaybackController:
 
     def _synthesize_one(self, page: int, idx: int, generation: int):
         key = (page, idx)
+        doc_version = None
         try:
             with self._lock:
                 if generation != self._generation:
                     return  # a seek made this stale before its turn in the worker queue came up
+                doc_version = self._doc_version
+                cache = self.cache
+                pdf_hash = self.pdf_hash
             sentences = self.sentences_for(page)
             if idx >= len(sentences):
                 return  # the document was re-segmented (converter switch) while this queued
             sentence = sentences[idx]
 
-            if self.cache_enabled:
-                cached = self.cache.get(sentence)
+            if self.cache_enabled and cache:
+                cached = cache.get(sentence)
                 if cached is not None:
-                    self._store_result(key, cached)
+                    self._store_result(key, cached, doc_version)
                     return
 
             chunks = split_for_synthesis(sentence.text, self.split_over_chars)
             if len(chunks) == 1:
-                result = self._call_engine(sentence.text, _new_temp_audio())
+                tmp = _new_temp_audio()
+                try:
+                    result = self._call_engine(sentence.text, tmp)
+                except Exception:
+                    try:
+                        os.remove(tmp)
+                    except OSError:
+                        pass
+                    raise
             else:
                 result = self._synthesize_chunked(chunks)
 
-            result.sentence_key = f"{self.pdf_hash}:{self.engine_name}:{self.voice}:{page}:{idx}"
-            if self.cache_enabled:
-                result = self.cache.put(sentence, result)
+            with self._lock:
+                stale_doc = doc_version != self._doc_version
+            if stale_doc:
+                try:
+                    os.remove(result.audio_path)
+                except OSError:
+                    pass
+                return
+
+            result.sentence_key = f"{pdf_hash}:{self.engine_name}:{self.voice}:{page}:{idx}"
+            if self.cache_enabled and cache:
+                result = cache.put(sentence, result)
             else:
                 # nothing owns this temp file once playback moves on
-                self._temp_files.append(result.audio_path)
-            self._store_result(key, result)
+                with self._lock:
+                    self._temp_files.append(result.audio_path)
+            self._store_result(key, result, doc_version)
         except Exception as exc:
             logger.exception("synthesis failed for page %d, sentence %d", page, idx)
             with self._lock:
-                self._errors[key] = (generation, f"{type(exc).__name__}: {exc}")
+                if doc_version is None or doc_version == self._doc_version:
+                    self._errors[key] = (generation, f"{type(exc).__name__}: {exc}")
         finally:
             with self._lock:
                 if self._pending.get(key) == generation:
                     del self._pending[key]
 
-    def _synthesize_chunked(self, chunks: list[str]) -> AudioResult:
+    def _synthesize_chunked(self, chunks: list[str], out_dir: str | None = None) -> AudioResult:
         """§10.3: sub-sentence chunking for synthesis granularity only — the
         chunks are concatenated back into one audio clip for playback."""
         import numpy as np
@@ -369,21 +398,33 @@ class PlaybackController:
                 self._call_engine(chunk, tmp)
                 data, sr = sf.read(tmp)
             finally:
-                os.remove(tmp)  # also on failure — otherwise a stalled chunk leaks a file
+                try:
+                    os.remove(tmp)  # also on failure — otherwise a stalled chunk leaks a file
+                except OSError:
+                    pass
             sample_rate = sample_rate or sr
             pieces.append(data)
 
         combined = np.concatenate(pieces)
-        out_path = _new_temp_audio(".wav")
-        sf.write(out_path, combined, sample_rate)
+        out_path = _new_temp_audio(".mp3", dir=out_dir)
+        try:
+            sf.write(out_path, combined, sample_rate)
+        except Exception:
+            try:
+                os.remove(out_path)
+            except OSError:
+                pass
+            raise
         duration_ms = int(len(combined) / sample_rate * 1000)
         return AudioResult(sentence_key="", audio_path=out_path, duration_ms=duration_ms, word_timings=None)
 
-    def _store_result(self, key: tuple[int, int], result: AudioResult):
+    def _store_result(self, key: tuple[int, int], result: AudioResult, doc_version: int | None = None):
         """Stored unconditionally, even if a seek happened while this was in
         flight: the audio is correct for its (page, index) regardless of when
         it arrived, and discarding finished work only buys a re-synthesis."""
         with self._lock:
+            if doc_version is not None and doc_version != self._doc_version:
+                return
             self._ready[key] = result
             self._errors.pop(key, None)
 
@@ -409,31 +450,29 @@ class PlaybackController:
     def pause(self):
         self.state = "PAUSED"
 
-    def stop(self):
-        self.state = "PAUSED"
-        self.current_index = 0
-        self._bump_generation()
-        self._seed_queue()
-
     def sentence_audio_ended(self):
         """Auto-advance to next sentence, crossing page boundary if needed."""
+        if self.next_position() is None:
+            self.state = "PAUSED"
+            return
         self.next_sentence()
 
     def next_sentence(self):
-        sents = self.sentences_for(self.current_page)
-        if self.current_index + 1 < len(sents):
-            self.current_index += 1
-        elif self.current_page < self.page_count:
-            self.current_page += 1
-            self.current_index = 0
+        nxt = self.next_position()
+        if nxt:
+            self.current_page, self.current_index = nxt
         self._seed_queue()
 
     def prev_sentence(self):
         if self.current_index > 0:
             self.current_index -= 1
-        elif self.current_page > 1:
-            self.current_page -= 1
-            self.current_index = max(0, len(self.sentences_for(self.current_page)) - 1)
+        else:
+            page = self.current_page - 1
+            while page >= 1 and not self.sentences_for(page):
+                page -= 1
+            if page >= 1:
+                self.current_page = page
+                self.current_index = len(self.sentences_for(page)) - 1
         self._bump_generation()
         self._seed_queue()
 
@@ -553,13 +592,17 @@ class PlaybackController:
         classes) roughly every time the buffer advanced. Everything that varies
         during playback now travels as data in the control div instead, so this
         is rendered once per page and cached."""
+        sents = self.sentences_for(self.current_page)
+        if not sents or self.state == "LOADING":
+            return '<div class="text-panel"></div>'
+
         cached = self._panel_html_cache.get(self.current_page)
         if cached is not None:
             return cached
 
         parts = []
         prev_block_index = None
-        for s in self.sentences_for(self.current_page):
+        for s in sents:
             span_id = f"sent-{s.page_no}-{s.index_in_page}"
             rendered = render_inline_html(s.display_text) if self.render_markdown else escape(s.text)
             inner = wrap_words_in_html(rendered)

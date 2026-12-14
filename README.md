@@ -62,7 +62,14 @@ pip install -e .
 python app.py
 ```
 
-Open <http://127.0.0.1:7860>, click **Open PDF**, and press play.
+Or with [`uv`](https://docs.astral.sh/uv/) (using the included `uv.lock`):
+
+```bash
+uv sync
+uv run app.py
+```
+
+Open <http://127.0.0.1:3320>, click **Open PDF**, and press play.
 
 Or pass the document on the command line to skip the file picker:
 
@@ -130,28 +137,35 @@ invalidates what you already synthesized with the previous one.
 ## Docker
 
 ```bash
-docker build -t pdf-active-reader .
-docker run -t -p 7860:7860 pdf-active-reader
+docker build -t pdf-immersive-reading .
+docker run -t -p 3320:3320 pdf-immersive-reading
 
 # with a document opened at startup — the container can only see what you mount
-docker run -t -p 7860:7860 -v "$PWD":/docs:ro pdf-active-reader /docs/paper.pdf
+docker run -t -p 3320:3320 -v "$PWD":/docs:ro pdf-immersive-reading /docs/paper.pdf
+```
+
+Or with Docker Compose (binds `127.0.0.1:3320`, persists `./.cache`, mounts `./config.yaml` read-only, and sets `GRADIO_ROOT_PATH=/pdf`):
+
+```bash
+docker compose up --build
 ```
 
 The image's entrypoint is `python app.py`, so anything after the image name is
 passed straight through as its arguments.
 
-`make docker` is a shortcut for the two commands above:
+`make docker` is a shortcut for building and running the container:
 
 ```bash
-make docker                    # port 7860
+make docker                    # port 3320
 make docker PORT=9999          # any other port
 make docker PDF=paper.pdf      # mounts the file's directory and opens it
 ```
 
-Pick a different port with `-e PORT=9999 -p 9999:9999`. The image installs
-the default dependencies only; for Kokoro, XTTS, Docling, marker, or MarkItDown you'll
-want a derived image that also installs the optionals as well. The cache is
-not persisted across container restarts unless you mount a volume at `/app/.cache`.
+Pick a different port with `-e PORT=9999 -p 9999:9999` (or `PORT=9999 docker compose up`).
+The image installs the default dependencies only; pass `--build-arg EXTRAS=...`
+(e.g. `EXTRAS=kokoro` or `EXTRAS=all`) to include optional engines or converters.
+With `docker run`, the cache is not persisted across container restarts unless you
+mount a volume at `/app/.cache`.
 
 ## How it works
 

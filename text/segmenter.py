@@ -76,7 +76,6 @@ def segment_page(page_text: str, page_no: int, produces_inline_markdown: bool = 
     (citation markers, variable names, footnotes), not a stray one to eat."""
     page_text = strip_html_tags(page_text)  # tags dropped, their content kept — for any converter
     sentences = []
-    cursor = 0
     idx = 0
     for block_index, (block_type, heading_level, block_text) in enumerate(_split_blocks(page_text)):
         if block_type in ("heading", "list_item"):
@@ -85,19 +84,12 @@ def segment_page(page_text: str, page_no: int, produces_inline_markdown: bool = 
             pieces = [_restore_et_al(s.strip()) for s in _seg.segment(_protect_et_al(block_text)) if s.strip()]
 
         for piece in pieces:
-            start = page_text.find(piece, cursor)
-            if start == -1:
-                start = cursor
-            end = start + len(piece)
-            cursor = end
             speech_text = strip_inline_markdown(piece) if produces_inline_markdown else piece
             sentences.append(
                 Sentence(
                     page_no=page_no,
                     index_in_page=idx,
                     text=speech_text,
-                    char_start=start,
-                    char_end=end,
                     block_type=block_type,
                     heading_level=heading_level,
                     block_index=block_index,

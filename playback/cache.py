@@ -1,8 +1,10 @@
 """On-disk audio+timing cache, per (pdf, engine, voice, sentence). §12."""
 
+import errno
 import json
 import os
 import re
+import shutil
 
 from models import AudioResult, Sentence, WordTiming
 
@@ -73,7 +75,15 @@ class AudioCache:
     def put(self, sentence: Sentence, result: AudioResult) -> AudioResult:
         audio_path, meta_path = self._paths(sentence)
         if result.audio_path != audio_path:
-            os.replace(result.audio_path, audio_path)
+            try:
+                os.replace(result.audio_path, audio_path)
+            except OSError as exc:
+                if exc.errno != errno.EXDEV:
+                    raise
+                tmp_dst = audio_path + ".tmp"
+                shutil.copyfile(result.audio_path, tmp_dst)
+                os.replace(tmp_dst, audio_path)
+                os.remove(result.audio_path)
         meta = {
             "sentence_key": result.sentence_key,
             "text": sentence.text,
@@ -88,6 +98,3 @@ class AudioCache:
         os.replace(meta_path + ".tmp", meta_path)
         result.audio_path = audio_path
         return result
-
-    def audio_path_for(self, sentence: Sentence) -> str:
-        return self._paths(sentence)[0]
