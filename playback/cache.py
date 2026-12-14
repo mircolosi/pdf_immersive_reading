@@ -34,7 +34,7 @@ class AudioCache:
         if not (os.path.exists(audio_path) and os.path.exists(meta_path)):
             return None
         try:
-            with open(meta_path, "r", encoding="utf-8") as f:
+            with open(meta_path, encoding="utf-8") as f:
                 meta = json.load(f)
         except (OSError, json.JSONDecodeError):
             # a sidecar truncated by a crash mid-write must read as a miss,

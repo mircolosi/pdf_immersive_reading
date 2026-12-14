@@ -1,0 +1,121 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>PDF Immersive Reading</title>
+  <link rel="icon" type="image/svg+xml" href="{{RD_BASE}}/logo.svg" />
+  <link rel="stylesheet" href="{{RD_BASE}}/static/styles.css" />
+  <script>
+    window.__RD_BASE__ = "{{RD_BASE}}";
+  </script>
+</head>
+<body>
+  <div id="rd-app">
+    <header class="rd-toolbar">
+      <div class="rd-bar rd-bar-top">
+        <div class="rd-brand">
+          <img src="{{RD_BASE}}/logo.svg" alt="" class="rd-logo" />
+          <span class="rd-title">PDF Immersive Reading</span>
+          <span id="rd-engine-info" class="rd-badge"></span>
+        </div>
+
+        <div class="rd-actions">
+          <div class="rd-tabs" role="tablist">
+            <button type="button" id="rd-tab-pdf" class="rd-tab active" data-mode="pdf">PDF</button>
+            <button type="button" id="rd-tab-text" class="rd-tab" data-mode="text">Text</button>
+          </div>
+
+          <label class="rd-btn rd-btn-primary rd-upload-label">
+            Open PDF
+            <input type="file" id="rd-file-input" accept=".pdf,application/pdf" hidden />
+          </label>
+
+          <label class="rd-field">
+            <span>Extractor</span>
+            <select id="rd-extractor"></select>
+          </label>
+
+          <label class="rd-field">
+            <span>Speed</span>
+            <select id="rd-speed">
+              <option value="0.5">0.50x</option>
+              <option value="1" selected>1.00x</option>
+              <option value="1.25">1.25x</option>
+              <option value="1.5">1.50x</option>
+              <option value="1.75">1.75x</option>
+              <option value="2">2.00x</option>
+            </select>
+          </label>
+
+          <button type="button" id="rd-theme-btn" class="rd-btn rd-icon-btn" title="Toggle dark mode">🌙</button>
+        </div>
+      </div>
+
+      <div class="rd-bar rd-bar-transport">
+        <div class="rd-transport">
+          <button type="button" id="rd-prev-page" class="rd-btn rd-icon-btn" title="Previous Page (PageUp)">⏮</button>
+          <button type="button" id="rd-prev-sent" class="rd-btn rd-icon-btn" title="Previous Sentence (←)">⏪</button>
+          <button type="button" id="rd-play-pause" class="rd-btn rd-icon-btn rd-play-btn" title="Play / Pause (Space)">▶</button>
+          <button type="button" id="rd-next-sent" class="rd-btn rd-icon-btn" title="Next Sentence (→)">⏩</button>
+          <button type="button" id="rd-next-page" class="rd-btn rd-icon-btn" title="Next Page (PageDown)">⏭</button>
+
+          <div class="rd-page-nav">
+            <span>Page</span>
+            <input type="number" id="rd-page-input" min="0" value="0" aria-label="Current page" />
+            <span>/ <span id="rd-page-total">0</span></span>
+          </div>
+        </div>
+
+        <div class="rd-view-controls" id="rd-pdf-controls">
+          <button type="button" id="rd-zoom-out" class="rd-btn rd-icon-btn" title="Zoom Out (-)">−</button>
+          <select id="rd-zoom-select" aria-label="Zoom level">
+            <option value="fit" selected>Fit Width</option>
+            <option value="0.75">75%</option>
+            <option value="1">100%</option>
+            <option value="1.25">125%</option>
+            <option value="1.5">150%</option>
+            <option value="2">200%</option>
+          </select>
+          <button type="button" id="rd-zoom-in" class="rd-btn rd-icon-btn" title="Zoom In (+)">+</button>
+          <button type="button" id="rd-follow-btn" class="rd-btn active" title="Auto-scroll to active sentence">Follow</button>
+        </div>
+      </div>
+
+      <div id="rd-progress" class="rd-progress hidden" role="progressbar" aria-valuemin="0" aria-valuemax="100">
+        <div class="rd-progress-track">
+          <div id="rd-progress-bar" class="rd-progress-bar"></div>
+        </div>
+        <span id="rd-progress-text" class="rd-progress-text"></span>
+      </div>
+      <div id="rd-warning" class="rd-warning hidden" role="status"></div>
+    </header>
+
+    <main id="rd-viewport">
+      <section id="pdf-stage" class="rd-stage">
+        <div id="rd-empty-pdf" class="rd-empty-card">
+          <p class="rd-empty-title">Open a PDF to start reading aloud</p>
+          <p class="rd-empty-sub">Click <strong>Open PDF</strong> above or drag and drop a <code>.pdf</code> file anywhere here. Click any word on the page to jump right to it.</p>
+        </div>
+        <div id="pdf-pages" class="pdf-pages"></div>
+      </section>
+
+      <section id="text-stage" class="rd-stage hidden">
+        <div class="rd-text-shell">
+          <div class="rd-text-composer">
+            <textarea id="rd-text-input" rows="6" placeholder="Paste plain text here to read aloud with word-level highlighting..."></textarea>
+            <button type="button" id="rd-read-text-btn" class="rd-btn rd-btn-primary">Read Text</button>
+          </div>
+          <div id="rd-text-panel-wrap" class="rd-text-card">
+            <div class="text-panel"></div>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <div id="rd-drop-overlay" class="rd-drop-overlay hidden">Drop PDF to open</div>
+  </div>
+
+  <script type="module" src="{{RD_BASE}}/static/app.js"></script>
+</body>
+</html>

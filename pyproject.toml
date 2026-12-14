@@ -8,10 +8,13 @@ license-files = ["LICENSE"]
 requires-python = ">=3.12"
 authors = [{ name = "mircolosi" }]
 
-# Default install: edge-tts engine + plain/pymupdf4llm converters only.
-# No ML models, no heavy downloads. Matches the current requirements.txt.
+# Default install: edge-tts engine + pymupdf-layout/plain extractors only.
+# No heavy TTS/docling models.
 dependencies = [
-    "gradio>=4.44",
+    "fastapi>=0.115",
+    "uvicorn>=0.30",
+    "python-multipart>=0.0.9",
+    "httpx>=0.27",
     "pymupdf>=1.24",
     "pysbd>=0.3.4",
     "edge-tts>=6.1",
@@ -20,25 +23,21 @@ dependencies = [
     "pyyaml>=6.0",
     "numpy>=1.26",
     "pymupdf4llm>=0.0.17",
-    "markdown-it-py>=3.0",
     "rapidocr>=3.9.2",
-    "onnxruntime>=1.17"
+    "onnxruntime>=1.17",
 ]
 
 [project.urls]
 Repository = "https://github.com/mircolosi/pdf_immersive_reading"
 
-# Optional, heavier backends — install with `pip install -e ".[kokoro]"`,
-# or `pip install -e ".[all]"` for everything (equivalent to the old
-# requirements-optional.txt).
+# Optional, heavier backends — install with `uv sync --extra kokoro`,
+# or `uv sync --extra all` for everything.
 [project.optional-dependencies]
 kokoro = ["kokoro>=0.7.0"]                # tts.engine: kokoro
 xtts = ["coqui-tts>=0.24"]                # tts.engine: xtts
-markitdown = ["markitdown[pdf]>=0.0.1a3"] # converter: markitdown
-docling = ["docling>=2.0"]                # converter: docling
-marker = ["marker-pdf>=1.0"]              # converter: marker
+docling = ["docling>=2.0"]                # extractor: docling
 all = [
-    "pdf-immersive-reading[kokoro,xtts,markitdown,docling,marker]",
+    "pdf-immersive-reading[kokoro,xtts,docling]",
 ]
 # `pip install -e ".[dev]"` — lint/format tools, not needed to run the app.
 dev = [

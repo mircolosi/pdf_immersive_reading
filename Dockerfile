@@ -35,4 +35,4 @@ ENV HOST=0.0.0.0
 ENV PORT=3320
 EXPOSE 3320
 
-ENTRYPOINT ["python", "app.py"]
+ENTRYPOINT ["/app/.venv/bin/python", "app.py"]

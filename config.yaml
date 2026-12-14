@@ -12,16 +12,13 @@ tts:
     speaker: default        # built-in default speaker, no cloning
 
 pdf:
-  render_dpi: 150
   strip_repeated_headers_footers: true
-  # Starting choice for the PDF->markdown converter dropdown in the GUI —
+  # Starting choice for the PDF layout extractor dropdown in the GUI —
   # unlike the TTS engine, this one is swappable live, no restart needed.
-  # plain: raw text, no markdown, zero extra deps (always available).
-  # pymupdf4llm: heuristic markdown, no ML model, fast, CPU.
-  # markitdown: lightweight generalist converter, no per-page split.
-  # docling: small layout ML model, CPU, good tables/reading-order.
-  # marker: full layout+OCR+equation ML pipeline, most precise, heaviest/slowest.
-  converter: pymupdf4llm
+  # pymupdf-layout: GNN layout + RapidOCR fallback + exact word coordinates.
+  # plain: raw PyMuPDF words sorted in reading order, zero ML deps.
+  # docling: layout ML model + exact word coordinates (optional extra).
+  extractor: pymupdf-layout
 
 playback:
   buffer_ahead: 2                          # sentences kept pre-synthesized

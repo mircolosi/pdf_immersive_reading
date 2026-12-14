@@ -2,10 +2,13 @@
 
 ### Features
 
-* add `docker-compose.yml` (`pdf-immersive-reading` service/container, `PORT=3320`, `GRADIO_ROOT_PATH=/pdf`, `.cache` persistence, and read-only `config.yaml` mount)
+* replace Gradio + Markdown side-panel with a FastAPI + Mozilla `pdf.js` reader featuring live on-PDF word & sentence highlighting (`<svg viewBox>` overlay) and click-to-seek directly on the PDF
+* replace Markdown converters with coordinate-aware layout extractors (`pymupdf-layout` default with GNN reading order + RapidOCR fallback, `plain`, and optional `docling`) and de-hyphenating coordinate segmentation
+* add continuous multi-page vertical scrolling with lazy canvas rendering, zoom controls (`Fit Width`, `75%`–`200%`, `+`/`-`), `Follow` auto-scroll, drag-and-drop upload, keyboard shortcuts, and real-time SSE playback state updates (`/api/events`)
+* keep **Text** mode as a dedicated tab for pasted plain text and prepare `PageData` for future Image mode
+* add `docker-compose.yml` (`pdf-immersive-reading` service/container, `PORT=3320`, `ROOT_PATH=/pdf`, `.cache` persistence, and read-only `config.yaml` mount)
 * switch `Dockerfile` to `uv sync --frozen` with a BuildKit cache mount, minimal runtime `COPY`s, `ARG EXTRAS` support, and default container port `3320`
 * add `uv.lock` for reproducible dependency resolution with `uv`
-* update page image automatically when sentence navigation (`next_sentence`, `prev_sentence`, auto-advance) crosses a page boundary
 
 ### Bug Fixes
 

@@ -1,4 +1,4 @@
-.PHONY: docker lint format check test install install-dev run env
+.PHONY: docker lint format check test install install-dev install-full run env
 
 PORT ?= 3320
 DOCS ?= $(CURDIR)
@@ -11,27 +11,27 @@ docker:
 	docker run --rm -t -p $(PORT):$(PORT) -e PORT=$(PORT) -v "$(DOCS)":/docs:ro pdf-immersive-reading $(PDF:%=/docs/%)
 
 lint:
-	ruff check . --fix
+	uv run ruff check . --fix
 
 format:
-	ruff format .
+	uv run ruff format .
 
 check: lint format test
 
 test:
-	python tests/test_pipeline.py
+	uv run tests/test_pipeline.py
 
 install:
-	pip install -e .
- 
+	uv sync
+
 install-dev:
-	pip install -e ".[dev]"
+	uv sync --extra dev
 
 install-full:
-	pip install -e ".[all]"
+	uv sync --extra all
 
 run:
-	python app.py
+	uv run app.py
 
 env:
-	python -m venv .venv
+	uv venv
